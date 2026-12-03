@@ -13,8 +13,7 @@ implementation of the BLE protocol used by the **KeyLinker** Android app
 
 It is based on:
 
-- Static analysis of KeyLinker **3.73** (jadx 1.5.7).
-- The existing JavaScript codec in `../keylinker-protocol/`.
+- Static analysis of the KeyLinker **3.73** Android app.
 - Hardware probing on a **Machenike G6 V2** (`ZXD2320`, reported VID/PID
   `0x1006/0x2013`).
 - Windows Bluetooth/GATT/HID captures and OTA file analysis.
@@ -236,9 +235,9 @@ for i = 0 .. n-1:
 
 Decryption reverses the process: XOR with the selected `K5` block, reconstruct
 `b3`, `b2`, `s`, undo the header, then XOR the payload. There is no state or
-external key; the transform is fully reversible. The JavaScript codec
-(`../keylinker-protocol/lib/keylinker.js`) is the canonical implementation and
-has been round-tripped over thousands of frames.
+external key; the transform is fully reversible. The Go implementation in
+[`internal/protocol/codec.go`](internal/protocol/codec.go) is round-tripped over
+thousands of frames in the unit tests.
 
 ### 4.4 Frame examples
 
@@ -549,9 +548,8 @@ step and cannot be nested into a macro.
 
 ## 11. Key/button codes
 
-Codes come from `util/c.java` (`f2733a`). The complete table is in
-`../keylinker-protocol/lib/keylinker.js` (`KL.KEYS`) and in
-`../keylinker_tables.json`. Summary:
+The codes are exposed as typed `KeyCode` constants in
+[`types.go`](types.go), from `KeyA` to `KeyNone`. Summary:
 
 | Range | Meaning |
 | --- | --- |
@@ -870,49 +868,47 @@ Implementation rules:
   write back, and verify.
 - Back off and re-handshake after disconnects.
 - Keep protocol tables in `protocol/`, not in the UI.
-- Add golden-frame tests from the existing JS codec and hardware captures.
+- Add golden-frame tests from hardware captures.
 - Version persisted profiles separately from protocol structs.
 
 ---
 
 ## 16. Probing recipes
 
-### 16.1 Web Bluetooth (fastest)
+### 16.1 Go library (fastest)
 
-Use the existing `keylinker-protocol` library:
+`golinker` is transport-agnostic: provide a `Transport` that writes encrypted
+frames and delivers notifications, then call `Open`:
 
-```js
-const ble = new KeyLinkerBLE({ namePrefix: 'G6' });
-await ble.connect();
-ble.on('frame', f => console.log(f.opcodeHex, f.payload));
-await ble.send(0x16, [0x03, 0xdf, 0xa9, 0x01]); // handshake
-await ble.send(0x91, []);                        // read device info
-```text
+```go
+dev, err := golinker.Open(ctx, transport)
+if err != nil {
+    return err
+}
+defer dev.Close()
 
-Serve over `http://localhost` (Web Bluetooth requires a secure context).
+info, _ := dev.Info(ctx)
+caps, _ := dev.Capabilities(ctx)
+```
 
-### 16.2 Windows WinRT / C Sharp
+Frame construction, sequencing and encryption/decryption all happen inside the
+library; the transport only moves bytes.
 
-- `BluetoothLEDevice.FromBluetoothAddressAsync` + `GetGattServicesAsync`.
-- Subscribe to the notify characteristic.
-- Send encrypted frames with `WriteValueAsync`.
-- Use `BluetoothCacheMode.Uncached` and retry when another app owns the GATT.
-
-### 16.3 HID (Switch mode)
+### 16.2 HID (Switch mode)
 
 - `HidSharp` or WebHID with VID `0x057E`, PID `0x2009`.
 - Read report `0x30`; parse accel/gyro at 13–24.
 - Keep Steam running with a gyro-using Desktop Layout if you need the IMU
   enabled; the controller otherwise sends `0x3F` (no IMU).
 
-### 16.4 Capture and diff
+### 16.3 Capture and diff
 
 To map unknown host fields (lights, motors, macros):
 
 1. Read and save the current configuration.
 2. Change exactly one field in the official app.
 3. Capture the encrypted BLE writes/notifications.
-4. Decrypt with the JS codec and diff the bytes.
+4. Decrypt with the Go codec (`internal/protocol`) and diff the bytes.
 5. Write the candidate frame back and observe the device.
 6. Document the field and add a regression test.
 
@@ -951,9 +947,9 @@ To map unknown host fields (lights, motors, macros):
 | `s1/b.java`, `s1/c.java`, `s1/u.java` | OTA transport and packet builder |
 | `w1/l.java` | on-device macro editor |
 | `l2/n.java` | button mapping + mapping macro editor |
-| `../keylinker-protocol/lib/keylinker.js` | verified JS codec |
-| `../keylinker-protocol/PROTOCOL.md` | original Spanish notes |
-| `../firmware/Fw-1006-2013-0105.fot` | official G6 V2 image used for OTA analysis |
+| `internal/protocol/codec.go` | Go frame codec and cipher |
+| `types.go` | typed `KeyCode` constants |
+| `device.go` | session, write queue and request/response helpers |
 
 ---
 
