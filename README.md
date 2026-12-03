@@ -1,8 +1,6 @@
 # golinker
 
-<p align="center">
-  <img src="images/golinker-gopher.png" alt="golinker gopher" width="520">
-</p>
+![golinker gopher](images/golinker-gopher.png)
 
 `golinker` is a reusable, clean-room Go implementation of the configuration
 protocol used by **KeyLinker**-compatible gamepads. It exposes typed protocol
