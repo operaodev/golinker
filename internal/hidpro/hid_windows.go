@@ -15,9 +15,9 @@ import (
 )
 
 var (
-	hidDLL       = windows.NewLazySystemDLL("hid.dll")
-	setupapi     = windows.NewLazySystemDLL("setupapi.dll")
-	kernel32     = windows.NewLazySystemDLL("kernel32.dll")
+	hidDLL   = windows.NewLazySystemDLL("hid.dll")
+	setupapi = windows.NewLazySystemDLL("setupapi.dll")
+	// kernel32     = windows.NewLazySystemDLL("kernel32.dll")
 	procGetCaps  = hidDLL.NewProc("HidP_GetCaps")
 	procGetAttr  = hidDLL.NewProc("HidD_GetAttributes")
 	procGetPrep  = hidDLL.NewProc("HidD_GetPreparsedData")
@@ -101,6 +101,8 @@ type candidate struct {
 	productID uint16
 	inputLen  int
 	outputLen int
+	usagePage uint16
+	usage     uint16
 }
 
 // enumerate returns all present HID collections.
@@ -158,6 +160,7 @@ func enumerate() ([]candidate, error) {
 		out = append(out, candidate{
 			path: path, vendorID: attrs.VendorID, productID: attrs.ProductID,
 			inputLen: int(caps.InputReportByteLength), outputLen: int(caps.OutputReportByteLength),
+			usagePage: caps.UsagePage, usage: caps.Usage,
 		})
 	}
 	return out, nil
@@ -183,6 +186,37 @@ func Open(vendorID, productID uint16) (*Device, error) {
 	if chosen == nil {
 		return nil, fmt.Errorf("HID device %04x:%04x not found", vendorID, productID)
 	}
+	return openCandidate(chosen)
+}
+
+// OpenGamepad selects a connected HID gamepad collection from its HID usage
+// rather than from a hard-coded VID/PID. If no Gamepad usage is present, it
+// falls back to the connected collection with the largest input report.
+func OpenGamepad() (*Device, error) {
+	all, err := enumerate()
+	if err != nil {
+		return nil, err
+	}
+	var chosen *candidate
+	for i := range all {
+		c := &all[i]
+		if c.inputLen <= 0 {
+			continue
+		}
+		isGamepad := c.usagePage == 1 && (c.usage == 4 || c.usage == 5 || c.usage == 8)
+		if chosen == nil ||
+			(isGamepad && !(chosen.usagePage == 1 && (chosen.usage == 4 || chosen.usage == 5 || chosen.usage == 8))) ||
+			(isGamepad == (chosen.usagePage == 1 && (chosen.usage == 4 || chosen.usage == 5 || chosen.usage == 8)) && c.inputLen > chosen.inputLen) {
+			chosen = c
+		}
+	}
+	if chosen == nil {
+		return nil, fmt.Errorf("connected HID gamepad collection not found")
+	}
+	return openCandidate(chosen)
+}
+
+func openCandidate(chosen *candidate) (*Device, error) {
 	h, err := windows.CreateFile(windows.StringToUTF16Ptr(chosen.path), genericRead|genericWrite, fileShareRead|fileShareWrite, nil, openExisting, 0, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open HID %s: %w", chosen.path, err)

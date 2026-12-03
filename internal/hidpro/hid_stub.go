@@ -26,6 +26,10 @@ func Open(_, _ uint16) (*Device, error) {
 	return nil, errors.New("hidpro: Windows only")
 }
 
+func OpenGamepad() (*Device, error) {
+	return nil, errors.New("hidpro: Windows only")
+}
+
 func (d *Device) Reports() <-chan Report { return nil }
 func (d *Device) Write([]byte) error     { return errors.New("hidpro: Windows only") }
 func (d *Device) Close() error           { return nil }
