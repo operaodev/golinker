@@ -1,8 +1,8 @@
-# golinker
+# GoLinker
 
-![golinker gopher](images/golinker-gopher.png)
+![GoLinker gopher](images/golinker-gopher.png)
 
-`golinker` is a reusable, clean-room Go implementation of the configuration
+**GoLinker** is a reusable, clean-room Go implementation of the configuration
 protocol used by **KeyLinker**-compatible gamepads. It exposes typed protocol
 operations while leaving discovery, connection ownership and UI concerns to the
 consuming application.
@@ -15,7 +15,7 @@ For the complete protocol/RE reference, see [PROTOCOL.md](PROTOCOL.md).
 
 ## Features and KeyLinker equivalents
 
-| KeyLinker screen / function | `golinker` API | Status |
+| KeyLinker screen / function | GoLinker API | Status |
 | --- | --- | --- |
 | Change Key | `ReadButtonMappings`, `WriteButtonMappings` | Implemented and persistence-tested |
 | Joystick range/reverse/exchange | `ReadStickSettings`, `WriteStickSettings` | Implemented; raw curve bytes preserved |
