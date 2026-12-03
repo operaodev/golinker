@@ -1,12 +1,58 @@
 # golinker
 
-`golinker` is a reusable, clean-room Go library for the configuration protocol
-used by **KeyLinker**-compatible gamepads. It exposes typed protocol operations
-only; discovering, connecting and closing the BLE/2.4G/HID link belongs to the
+<p align="center">
+  <img src="images/golinker-gopher.png" alt="golinker gopher" width="520">
+</p>
+
+`golinker` is a reusable, clean-room Go implementation of the configuration
+protocol used by **KeyLinker**-compatible gamepads. It exposes typed protocol
+operations while leaving discovery, connection ownership and UI concerns to the
 consuming application.
 
+The library is transport-agnostic: it works with BLE, a 2.4G receiver or any
+other link as long as the application provides the vendor frames through the
+small `Transport` interface.
+
+## Features and KeyLinker equivalents
+
+| KeyLinker screen / function | `golinker` API | Status |
+|---|---|---|
+| Change Key | `ReadButtonMappings`, `WriteButtonMappings` | Implemented and persistence-tested |
+| Joystick range/reverse/exchange | `ReadStickSettings`, `WriteStickSettings` | Implemented; raw curve bytes preserved |
+| Joystick processing | `AxisProcessor` | Deadzone, scale, invert, X/Y swap, smoothing and curves |
+| Trigger range/exchange | `ReadTriggerSettings`, `WriteTriggerSettings` | Implemented and persistence-tested |
+| Trigger processing | `AxisProcessor.ApplyScalar` | Deadzone, scale, curve and smoothing |
+| Motors | `ReadMotorConfig`, `WriteMotorConfig`, `Rumble` | Four intensities plus optional host activation |
+| Inactivity shutdown | `MotorConfig.ShutdownAfter`, `SetShutdownAfter` | Implemented and persistence-tested |
+| Turbo/combo | `ReadTurboSettings`, `WriteTurboSettings` | Implemented and persistence-tested |
+| Macro M1–M6/ML/MR | `ReadMacroLayout`, `ReadMacro`, `WriteMacro` | Storage and readback verified |
+| Lamplight | `ReadLights`, `WriteLights` | RGB, brightness, speed and breathing/fade |
+| Sensor calibration | `EnterSensorCalibration`, `CalibrateGyro` | Mode command and host bias calibration |
+| Device info/capabilities | `Info`, `Capabilities` | Implemented |
+| Live IMU | `StartSensor`, `SensorFrame` | BLE `0x5C` or HID `0x30`, depending on visible service |
+| Change Key to Sensor (`220`) | Button mapping `KeySensor` | Mapping implemented; sensitivity/radius pending |
+
+## Installation
+
+```bash
+go get github.com/operaodev/golinker
+```
+
+## Usage
+
+The application connects the controller and supplies an already-subscribed
+transport:
+
 ```go
-transport := myApp.ConnectedKeyLinkerTransport() // already subscribed
+type Transport interface {
+    Write(ctx context.Context, encryptedFrame []byte) error
+    Notifications() <-chan []byte
+}
+```
+
+Minimal session:
+
+```go
 dev, err := golinker.Open(ctx, transport)
 if err != nil {
     return err
@@ -17,161 +63,143 @@ info, _ := dev.Info(ctx)
 caps, _ := dev.Capabilities(ctx)
 lights, _ := dev.ReadLights(ctx)
 motors, _ := dev.ReadMotorConfig(ctx)
-macros, _ := dev.ReadMacroRaw(ctx, 0)
 ```
 
-`Transport` is deliberately small:
+Read and modify configuration:
 
 ```go
-type Transport interface {
-    Write(ctx context.Context, encryptedFrame []byte) error
-    Notifications() <-chan []byte
-}
+mappings, _ := dev.ReadButtonMappings(ctx)
+sticks, _ := dev.ReadStickSettings(ctx)
+triggers, _ := dev.ReadTriggerSettings(ctx)
+turbo, _ := dev.ReadTurboSettings(ctx)
+layout, _ := dev.ReadMacroLayout(ctx)
 ```
 
-The application owns connection lifetime; `Device.Close` stops the protocol
-session but does not close the transport. 2.4G works only if the receiver
-exposes the same vendor frame channel; the G6 V2 dongle normally does not.
+Always read first, preserve unknown fields, write, re-read and restore when the
+operation is diagnostic.
 
-## Implemented and hardware-tested
+### Analog processing
 
-Verified on a KeyLinker-compatible controller (`VID 1006`, `PID 2013`,
-firmware `1.13`):
-
-- frame codec, checksum, encryption and handshake;
-- device identity and capability bitfields;
-- lighting read/write (`0xB7`/`0x37`) with exact restore;
-- motor intensity read/write (`0xB3`/`0x33`) with exact restore;
-- on-device host macro read/write (`0xB5`/`0x35`);
-- HID gamepad report `0x30` when that service/report is present: buttons,
-  accelerometer, gyroscope and host-side gyro bias calibration;
-- optional motor activation through a `MotorActivation` implementation.
-
-`Device.Rumble` only works when the application supplies `WithActivator(...)`.
-The hardware test uses a HID gamepad output report (`0x10`) or a visible
-XInput service for the actual pulse; the KeyLinker GATT protocol stores
-intensity but does not itself expose a verified "vibrate now" command.
-
-On hardware, writing all four intensities from `200` down to `0` changed the
-perceived strength of the HID pulse, and turning off both motors of a side
-(`L+LQ` or `R+RQ`) visibly reduced the vibration. A four-motor controller still
-has only left/right HID rumble channels: turning off just one motor of a pair
-leaves its companion active, so individual LQ/RQ isolation cannot be proven
-through the standard `0x10` report alone.
-
-`AxisProcessor` provides shared host-side processing for joysticks, triggers
-and gyroscope: deadzone (axial/radial), rescale, scale, inversion, X/Y swap,
-curve and time-based smoothing. These transforms are application-side and are
-not written to the controller.
+`AxisProcessor` is shared by joysticks, triggers and gyroscope data:
 
 ```go
 stickAxis := golinker.NewAxisProcessor(golinker.AxisConfig{
-    Deadzone: 0.08, DeadzoneMode: golinker.DeadzoneRadial, Rescale: true,
-    Invert: [3]bool{false, true, false}, Smoothing: 30 * time.Millisecond,
+    Deadzone:     0.08,
+    DeadzoneMode: golinker.DeadzoneRadial,
+    Rescale:      true,
+    Invert:       [3]bool{false, true, false},
+    Smoothing:    30 * time.Millisecond,
+    Points: []golinker.CurvePoint{
+        {Input: 0, Output: 0},
+        {Input: 0.5, Output: 0.2},
+        {Input: 1, Output: 1},
+    },
 })
-triggerAxis := golinker.NewAxisProcessor(golinker.AxisConfig{
-    Deadzone: 0.02, DeadzoneMode: golinker.DeadzoneAxial, Rescale: true,
-})
+
 left := stickAxis.Apply2D(golinker.Vector2{X: rawX, Y: rawY})
-trigger := triggerAxis.ApplyScalar(rawTrigger)
 ```
 
-Persistent stick settings (`0xB1`/`0x31`) and trigger settings (`0xB2`/`0x32`)
-are exposed as raw-preserving typed structures. On the tested controller both
-were written, survived a disconnect/reconnect, and were restored successfully.
-
-Also implemented and verified across a fresh BLE connection:
-
-- Change Key mappings (`0xB0[0,3]` + `0xB6`, write `0x36`);
-- turbo/combo (`0xB0[0,4]` + `0xB4`, write `0x34`);
-- inactivity shutdown time, stored in the four motor off-time bytes.
-
-`ReadButtonMappings` exposes the 16-entry physical→output table, so the Sensor
-key (`220`) can now be assigned as an output. `ReadTurboSettings` exposes the
-supported keys and manual/automatic modes; speed and unknown bytes are
-preserved. `MotorConfig.ShutdownAfter` / `SetShutdownAfter` implement the
-1..30 minute / infinite shutdown field.
-
-`EnterSensorCalibration` sends the same command as the app's Sensor
-Calibration button. The physical confirmation sequence must still be completed
-on the controller, and persistent calibration storage has not been proven.
-
-`AxisConfig.Points` implements arbitrary piecewise-linear custom response
-curves in the host processor, in addition to the exponent curve. The raw
-four-byte stick/trigger curve fields are preserved, but their mapping to the
-KeyLinker graph control points is not decoded yet.
-
-Modes are not inferred from a console name. Use `-tests services` to inspect
-what is actually visible: KeyLinker GATT, HID report IDs, IMU source and XInput.
-An IMU is only claimed when the HID `0x30` report or the BLE `0x5C` stream is
-actually observed; the capability block alone is not treated as proof.
-
-Lighting payloads can carry up to four RGB zones, and `WriteLights` accepts
-them. The tested G6 V2 advertises one zone (`light_zones=1`) but nevertheless
-accepted and echoed a four-zone write; physically it still displayed a single
-colour group. Do not assume that echoed hidden zones are independently visible.
-
-KeyLinker 3.73's lighting payload exposes RGB, brightness, a speed value and a
-breathing/fade bit:
-
-- `Data4`: low eight speed bits.
-- `Data5` bits 4..6: high three speed bits.
-- `Data5` bit 7: breathing/fade.
-
-No persistent "alternate colours" or named pulse-effect selector was found.
-Host-side colour animation is possible by repeatedly writing lights, but it
-runs only while the application is connected; it is not stored in the
+Use a separate processor per stream. Host-side processing is not stored in the
 controller.
 
-On the tested firmware, speeds `0`, `128` and `2047` all produced a slow fade
-rather than a distinct fast blink. The speed field is encoded correctly, but
-this unit apparently does not map it to a fast pulse/blink animation. Treat
-blink/colour-swap as firmware-specific until a capture from a vendor UI proves
-otherwise.
+### Motor activation
 
-Host macros use a controller-specific ordered key-column layout.
-`ReadMacroLayout` obtains it from the controller with `0xB0 [0,5]` and decodes
-the firmware's run-length table; the hardware test uses `-macro-layout auto`.
-`ReadMacroRaw`/`WriteMacroRaw` remain available for diagnostics, and
-`ReadMacro`/`WriteMacro` also accept an explicit `MacroLayout`.
+`Device.Rumble` requires an optional host implementation:
 
-On the tested G6 V2 the layout is 18 columns:
-`0x12,0x13,DPAD_DOWN,DPAD_UP,DPAD_RIGHT,DPAD_LEFT,A,B,X,Y,LB,RB,LT,RT,L3,R3,0x5D,0x5E`.
-
-Macro storage and readback were verified on hardware. End-to-end playback could
-not be certified on the tested unit because the button used as "M1" emits `A`
-by itself (confirmed with an empty macro), so it is not currently bound to the
-host-macro trigger. Bind a physical control to the M1 output in KeyLinker, then
-rerun the macro test.
-
-## Hardware test
-
-```powershell
-go build -o bin\golinker-hwtest.exe .\cmd\golinker-hwtest
-.\bin\golinker-hwtest.exe -scan
-.\bin\golinker-hwtest.exe -address 98:B6:xx:xx:xx:xx -tests info,sensor
-.\bin\golinker-hwtest.exe -address 98:B6:xx:xx:xx:xx -tests lights,motors -yes
-.\bin\golinker-hwtest.exe -address 98:B6:xx:xx:xx:xx -tests services
-.\bin\golinker-hwtest.exe -address 98:B6:xx:xx:xx:xx -tests info,lights,motors -yes -no-hid
-.\bin\golinker-hwtest.exe -address 98:B6:xx:xx:xx:xx -tests analog -yes
-.\bin\golinker-hwtest.exe -address 98:B6:xx:xx:xx:xx -tests persist -yes
-.\bin\golinker-hwtest.exe -address 98:B6:xx:xx:xx:xx -tests lights4 -yes
-.\bin\golinker-hwtest.exe -address 98:B6:xx:xx:xx:xx -tests macros -macro-slot 0 -yes -macro-layout auto
+```go
+dev, _ := golinker.Open(ctx, transport, golinker.WithActivator(myRumble))
+err := dev.Rumble(ctx, 0.7, 0.7, 800*time.Millisecond)
 ```
 
-When a 2.4G receiver enumerates as an XInput input service while the
-`G6V2_APP` BLE configuration service remains available, the hardware test uses
-XInput automatically for vibration. `-no-hid` avoids opening the HID gamepad
-collection when both services are visible. On the tested receiver this worked:
-configuration, red LED changes, the 200→0 intensity sweep and paired motor
-shutdowns all took effect over 2.4G. Decision logic is based on visible
-services/report IDs, not on a console-family label.
+The KeyLinker GATT protocol stores motor intensity but does not expose a
+verified "vibrate now" command. The hardware test uses HID or XInput when that
+service is visible.
 
-Physical LED/vibration checks are visible to the operator. The macro test asks
-for the macro trigger to be pressed while it reads HID button reports; changes
-are restored even when a check fails.
+## Hardware behavior and limitations
 
-`go test ./...` is offline and never touches hardware.
+- **2.4G:** depends on the receiver. The configuration GATT service may coexist
+  with an XInput gamepad service; it is not guaranteed.
+- **IMU:** only claimed when BLE `0x5C` or HID `0x30` is actually observed. A
+  capability bit alone is not treated as proof.
+- **Motors:** XInput/HID expose left/right rumble channels; the four firmware
+  intensities are grouped as `L+LQ` and `R+RQ`.
+- **Lighting:** up to four zones fit in the payload, but the tested G6 V2
+  displays a single physical colour group. Fast blink/colour-swap effects are
+  firmware-dependent and are not a documented persistent feature.
+- **Curves:** stick/trigger raw curve bytes are preserved. The exact mapping to
+  KeyLinker graph points is still being decoded.
+- **Macro playback:** storage/readback is verified; triggering depends on the
+  physical control being bound to the macro slot.
+- **Gyroscope:** host bias calibration is implemented. Persistent sensitivity
+  and radius for the Sensor `220` mapping are not decoded yet.
+- **Sensor calibration:** the controller still requires its physical
+  confirmation sequence.
+
+## Hardware tests
+
+Hardware validation is a Go integration test, not a CLI.
+
+```text
+hardware_windows_test.go
+```
+
+The `_windows_test.go` suffix excludes it on other operating systems. It loads
+`.env` from the module root. Create `.env` locally (it is gitignored):
+
+```env
+GOLINKER_HARDWARE=true
+GOLINKER_DEVICE_NAME=G6V2_APP
+GOLINKER_DEVICE_ADDRESS=
+GOLINKER_SCAN_TIMEOUT=10s
+GOLINKER_ALLOW_WRITES=false
+GOLINKER_DISABLE_HID=false
+GOLINKER_DISABLE_XINPUT=false
+
+GOLINKER_TEST_SERVICES=true
+GOLINKER_TEST_INFO=true
+GOLINKER_TEST_ANALOG=true
+GOLINKER_TEST_MAPPINGS=true
+GOLINKER_TEST_TURBO=true
+GOLINKER_TEST_OTHER=true
+
+# Physical interaction tests
+GOLINKER_TEST_SENSOR=false
+GOLINKER_TEST_BUTTONS=false
+GOLINKER_TEST_STICKS=false
+GOLINKER_TEST_TRIGGERS=false
+GOLINKER_TEST_GYROMOTION=false
+GOLINKER_INPUT_SECONDS=10
+GOLINKER_REQUIRE_MOTION=false
+
+# Write/restore and persistence tests
+GOLINKER_TEST_LIGHTS=false
+GOLINKER_TEST_MOTORS=false
+GOLINKER_TEST_MACROS=false
+GOLINKER_TEST_PERSIST=false
+GOLINKER_TEST_LIGHTS4=false
+GOLINKER_TEST_LIGHTFX=false
+```
+
+Run normal and hardware tests:
+
+```powershell
+go test ./...
+go test -run TestHardware -v .
+go test -run TestHardwarePersistence -v .
+```
+
+With `GOLINKER_ALLOW_WRITES=true` the tests write and restore configuration.
+Persistence runs a disconnect/reconnect cycle. Live stick/trigger/gyro tests
+require physical movement and `GOLINKER_REQUIRE_MOTION=true` to fail when no
+movement is detected.
+
+HID vendor/product IDs are detected from the connected HID collections; XInput
+is detected by service availability. No VID/PID environment variables are
+needed.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
 
 ---
 
@@ -194,11 +222,12 @@ It is based on:
   `0x1006/0x2013`).
 - Windows Bluetooth/GATT/HID captures and OTA file analysis.
 
-> Status: the frame codec, encryption, device information and the live sensor
-> report are verified against hardware. Some host-configuration payloads
-> (lighting, motors, some macro blocks) are only partially mapped. Everything
-> marked **TODO** needs a fresh capture or more disassembly before it is relied
-> on.
+> Status: the codec, device information, lighting, motors, persistent
+> stick/trigger settings, Change Key, turbo, inactivity shutdown, host macros
+> and HID IMU have been validated on hardware. Remaining gaps are listed in the
+> Known unknowns section, notably exact UI graph-point curves, persistent gyro
+> sensitivity/radius and some OTA internals. Everything marked **TODO** still
+> needs a capture or more disassembly before it is relied on.
 
 > Legal/safety: this is interoperability work on hardware you own. Do not use it
 > to attack other people's devices. Do not flash modified firmware; see the OTA
