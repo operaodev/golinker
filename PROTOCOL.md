@@ -514,8 +514,8 @@ The 3-byte macro header is:
 - high nibble of byte 2: flags, preserved but not fully decoded.
 
 A zero loop interval runs the macro once. A non-zero interval repeats it after
-that delay; this was confirmed on hardware. The interval has a maximum of 4095
-units (20.475 s).
+that delay and **keeps repeating until the macro control is pressed again**; this
+was confirmed on hardware. The interval has a maximum of 4095 units (20.475 s).
 
 The controller writes the macro table with opcode `0x27` blocks. Each macro is a
 list of steps plus loop metadata. Macros cannot contain other macros: every step

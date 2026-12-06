@@ -148,8 +148,9 @@ service is visible.
   between events. Steps can hold buttons, an 8-way left-stick direction, an
   8-way right-stick direction, or any combination. `Macro.Loop` is the repeat
   interval in 5 ms units (12-bit); zero runs the macro once, and a non-zero value
-  repeats it after that delay. This behavior was confirmed on hardware. The high
-  nibble in `Macro.Flags` is preserved, but its remaining bits are not decoded.
+  repeats it after that delay **until the macro control is pressed again**. This
+  behavior was confirmed on hardware. The high nibble in `Macro.Flags` is
+  preserved, but its remaining bits are not decoded.
 - **Gyroscope:** host bias calibration is implemented. Persistent sensitivity
   and radius for the Sensor `220` mapping are not decoded yet.
 - **Sensor calibration:** the controller still requires its physical
