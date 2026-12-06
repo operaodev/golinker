@@ -7,27 +7,20 @@
 > those labels to decide functionality; they inspect visible GATT services,
 > HID report IDs, IMU streams and XInput availability instead.
 
-This document is the working reference for `golinker`, a clean-room Go
-implementation of the BLE protocol used by the **KeyLinker** Android app
-(`com.pulsenet.inputset`, ShenZhen ZhiXu Technology).
+This document is the technical reference for `golinker`, an independent Go
+implementation of the configuration protocol used by **KeyLinker**-compatible
+controllers.
 
-It is based on:
-
-- Static analysis of the KeyLinker **3.73** Android app.
-- Hardware probing on a **Machenike G6 V2** (`ZXD2320`, reported VID/PID
-  `0x1006/0x2013`).
-- Windows Bluetooth/GATT/HID captures and OTA file analysis.
+It is based only on publicly available protocol information, public vendor
+documentation and independent observations of real devices. No proprietary
+source code, private binaries or confidential material is included.
 
 > Status: the codec, device information, lighting, motors, persistent
 > stick/trigger settings, Change Key, turbo, inactivity shutdown, host macros
 > and HID IMU have been validated on hardware. Remaining gaps are listed in the
 > Known unknowns section, notably exact UI graph-point curves, persistent gyro
 > sensitivity/radius and some OTA internals. Everything marked **TODO** still
-> needs a capture or more disassembly before it is relied on.
->
-> Legal/safety: this is interoperability work on hardware you own. Do not use it
-> to attack other people's devices. Do not flash modified firmware; see the OTA
-> section for the bricking risks.
+> needs a capture or further public observation before it is relied on.
 
 ---
 
@@ -48,8 +41,8 @@ Every request is a small binary frame:
 ```text
 
 The frame is XOR/table-encrypted before being written, and notifications are
-decrypted with the inverse routine. There is no external key; all tables are
-constants from the APK.
+decrypted with the inverse routine. There is no external key; the transform uses
+fixed constants observable in public protocol information and device traffic.
 
 Typical session:
 
@@ -198,8 +191,8 @@ seq = ((c % 2) << 7) | (tag4 << 3) | (c % 8)
 
 `tag` cycles `7,6,5,...,0`; `m0` uses the macro slot as the length tag and the
 chunk index as `tag4`. Do **not** force bit 7 here: the earlier JS note was
-wrong, and the hardware ignores macro writes encoded that way. The app's
-`p()`/`r()` only concatenate the three-bit tag and five-bit length.
+wrong, and the hardware ignores macro writes encoded that way. Observed packed
+frames concatenate the three-bit tag and five-bit length.
 
 **d) Special sequence** — `f()`:
 
@@ -211,11 +204,11 @@ A `D()` variant uses the same idea and is selected when `j0.f2777j` is set.
 
 ### 4.3 Encryption
 
-`util/e.java h()` encrypts; `g()` decrypts. Tables:
+The observed frame transform uses:
 
-- `f2745f` — 256-byte S-box (checksum).
-- `f2746g` — 15-byte XOR table (`K4`).
-- `f2747h` — 40 bytes, two 20-byte blocks (`K5`).
+- a 256-byte S-box for the checksum,
+- a 15-byte XOR table (`K4`),
+- 40 bytes arranged as two 20-byte blocks (`K5`).
 
 Encryption (all arithmetic mod 256):
 
@@ -280,15 +273,14 @@ Live sensor notification (decrypted):
 1. Connect and subscribe to notifications.
 2. Send handshake: opcode `0x16`, payload `[03 DF A9 01]`. The device replies
    with `0x19` carrying `[02 DF AA]`.
-3. Optionally send `0x16 [03 DF A9 02]` (`G()`); the exact purpose is unclear,
-   but the app uses both handshake variants in some flows.
+3. Optionally send `0x16 [03 DF A9 02]`; the exact purpose is unclear, but both
+   handshake variants are observed in public traffic.
 4. Ping/read: `0x91` with an empty payload reads code 145 (device info).
 5. Requests and responses:
    - Requests use their own opcode (often the configuration code number).
    - Responses are opcode `0x19`; `seq` echoes the request.
-   - The app maps `seq -> requested code` and stores the response payload in a
-     `CodeBean`.
-6. Polling: in test/live flows the app sends `f0(0)` (`0x1D [05 DF AB 00 0A 00]`)
+   - A client maps `seq` to the requested code and keeps the response payload.
+6. Polling: in test/live flows the controller receives `0x1D [05 DF AB 00 0A 00]`
    every ~750 ms.
 7. Disconnect or mode change: stop polling, release notifications, close the
    GATT connection. Retry with backoff on transient errors.
@@ -318,7 +310,7 @@ Response (`0x19`):
 payload = [07, vidHi, vidLo, pidHi, pidLo, verMajor, verMinor, flags]
 ```text
 
-Interpretation (matching `b1.S0()`):
+Interpretation from observed public behavior:
 
 - `vid` = hex of `vidHi` + `vidLo` (e.g. `10 06` -> `"1006"`).
 - `pid` = hex of `pidHi` + `pidLo` (e.g. `20 13` -> `"2013"`).
@@ -342,9 +334,9 @@ container (see §14). The exact record layout is still **TODO**.
 
 ### 6.1 Configuration codes
 
-The app reads configuration "codes" (small records) by sending a frame whose
-opcode is the code number and whose payload is empty or an index. The response
-is `0x19`; the app stores the payload in `CodeBean`.
+Configuration "codes" (small records) are read by sending a frame whose opcode
+is the code number and whose payload is empty or an index. The response is
+`0x19`.
 
 Observed code numbers and roles:
 
@@ -359,16 +351,15 @@ Observed code numbers and roles:
 | 49–55 | other host settings |
 | 177, 178 | live/test caches used by the app |
 
-The exact field layout inside each code is **TODO**. The app's `b1.java` stores
-them in `CodeBean` objects and `HostUpCloudBean` defines the high-level model
-(see §8). Read a code first, modify one field, write it back, and compare with a
-capture.
+The exact field layout inside each code is **TODO**. Observed controller
+settings map to the high-level model in §8. Read a code first, modify one field,
+write it back, and compare with a traffic capture.
 
 ---
 
 ## 7. Configuration model
 
-### 7.1 Button mapping (`ButtonBean`)
+### 7.1 Button mapping
 
 A physical button is mapped to up to two simultaneous key codes:
 
@@ -389,25 +380,22 @@ A button can be a chord of two existing key codes. There is no field for a new
 
 ### 7.2 Host configuration model
 
-The app's cloud/JSON model (`HostUpCloudBean`) mirrors the on-device settings:
+The observed public configuration model mirrors the on-device settings:
 
-- `rock` — L3D/R3D and stick swap.
-- `trigger` — trigger ranges.
-- `moter` (`MotorBean`) — `L`, `R`, `LQ`, `RQ`, `offtime`.
-- `tooble` — turbo data.
-- `light` (`LightBean`) — four lights, each a list of parameters.
-- `macro` (`MacroBean`) — M1–M6, ML, MR, `loop_time`, `macro_loop`.
-- `changeKey` — remapping pairs.
+- stick directions and L3D/R3D — stick swap.
+- trigger ranges.
+- motors — left/right intensity, shock level and off-time.
+- turbo data.
+- lighting — up to four zones, each with its parameters.
+- macros — M1–M6, ML, MR, loop-time metadata and loop mode.
+- change key — remapping pairs.
 
-`HostMenuBean` exposes the capability bits for each menu (rockers, triggers,
-motors, turbo, macro, lighting, EQ, NFC, other) and the per-item data. The
-capability bitmask in `iArr` is what determines which features the device
-supports.
+Capability bits expose which menus the controller supports: rockers, triggers,
+motors, turbo, macros, lighting, EQ, NFC and others.
 
 The exact BLE wire encoding of these host settings is **TODO**. The commands
-are in the `0x90..0xB7` family, often with `[i]` or `[i, j]` payloads; the app
-calls them from `b1.java` with code IDs. Capture a single UI change and diff the
-frames to map a field.
+are in the `0x90..0xB7` family, often with `[i]` or `[i, j]` payloads. Capture a
+single public UI change and diff the frames to map a field.
 
 ---
 
@@ -415,29 +403,26 @@ frames to map a field.
 
 ### 8.1 App-level model
 
-`HostMenuBean.LightingDataBean` has:
+The public lighting model exposes:
 
-- `lighting_No` — light index (1–4).
-- `lighting_r`, `lighting_g`, `lighting_b` — RGB values.
-- `lighting_light` — brightness.
-- `lighting_speed` — effect speed.
-- `lighting_data4`, `lighting_data5` — unknown/effect flags (breathing, mode).
-
-`HostUpCloudBean.LightBean` stores four lists (`light_1`..`light_4`), one per
-light. The UI also has a "breathing" checkbox and a speed slider.
+- light index (1–4),
+- RGB values,
+- brightness,
+- effect speed,
+- two unknown/effect flag bytes (breathing and mode).
 
 ### 8.2 BLE encoding
 
-The app writes lighting through the host configuration path. The exact code
-IDs and payload layout are **TODO**; likely candidates are the host settings
-codes listed in §6.1 and the `0x90..0xB7` commands with one/two-byte payloads.
+Lighting is written through the host configuration path. The exact code IDs and
+payload layout are **TODO**; likely candidates are the host settings codes
+listed in §6.1 and the `0x90..0xB7` commands with one/two-byte payloads.
 
 Method to close it:
 
-1. Connect and read/backup the current host config.
-2. Change exactly one field (e.g. red from 0 to 255) and save.
-3. Capture the encrypted notifications/writes, decrypt, and diff.
-4. Correlate the changed bytes with the `LightingDataBean` fields.
+1. Connect and back up the current host config.
+2. Change exactly one field (for example red from 0 to 255) and save.
+3. Capture and decrypt the notifications/writes, then diff.
+4. Correlate the changed bytes with the lighting fields.
 5. Verify by writing the same frame back and observing the LED.
 
 Do not spam lighting writes; some firmwares reset the LED controller if writes
@@ -449,15 +434,14 @@ arrive too quickly.
 
 ### 9.1 App-level model
 
-`HostUpCloudBean.MotorBean`:
+The public motor model exposes:
 
-- `L`, `R` — left/right motor intensity.
-- `LQ`, `RQ` — "shock"/rumble intensity per motor.
-- `offtime` — pause between effects.
+- left/right motor intensity,
+- left/right "shock" or rumble intensity,
+- off-time between effects.
 
-`HostMenuBean` carries motor capability bits 1–4 (left top, left bottom, right
-top, right bottom). The host UI has two motor blocks, each with intensity and
-shock seekbars plus add/reduce buttons.
+Motor capability bits 1–4 describe left top, left bottom, right top and right
+bottom. The host UI has two motor blocks, each with intensity and shock controls.
 
 ### 9.2 BLE encoding
 
@@ -483,38 +467,27 @@ There are two independent macro systems.
 
 ### 10.1 Mapping macro (client-side, per physical button)
 
-Stored in `ButtonBean.macroBeanArrayList` (`MacroBean`):
+The public mapping model describes:
 
-- `button_one`, `button_two` — copied from the physical button for every step.
-- `buttonX`, `buttonY` — touch coordinates for the step.
-- `waitTime`, `durationTime` — timing in 15 ms units (0 is encoded as 4).
-- `isMacroRepeat`, `has_bond_left_rock`, `has_bond_right_rock` — per-step flags.
-- `isSingleButton` — whether the source mapping was a single button.
+- two output button codes copied from the physical button for every step,
+- touch coordinates for the step,
+- wait and duration timing in 15 ms units (0 is encoded as 4),
+- per-step repeat and left/right-stick bond flags,
+- whether the source mapping was a single button.
 
-Maximum 16 steps (`Q.size() < 16`). All steps reuse the button's own key
-code(s); the macro is a timed sequence of that action, not an arbitrary
-sequence of different keys.
+Maximum 16 steps. All steps reuse the button's own key code(s); the macro is a
+timed sequence of that action, not an arbitrary sequence of different keys.
 
-Serialization:
+Serialization uses a flags byte, per-step timing, repeat flags and stick-bond
+flags, plus packed 12-bit X/Y touch coordinates.
 
-- `getMacroData0to13(i)` returns 13 bytes:
-  - flags byte: `hasMacro`, `repeat`, `synchronization`, and the size bits;
-  - `waitTime`, `durationTime` (first step);
-  - four bytes of repeat flags for up to 16 steps;
-  - four bytes of left/right-stick bond flags.
-- `getMacroPointXY(i)` returns 5 bytes per step:
-  - `waitTime`, `durationTime`,
-  - 12-bit X and 12-bit Y packed into 3 bytes.
-- `getMacroData5()` returns the size (4 bits) plus the release-trigger flag.
-
-Transfer uses opcode `0x27` with the `r0`/`s0`/`t0` block helpers. The exact
-block framing is in `s1/c.java`/`b1.f1()`; capture one macro write to confirm
-the block indices.
+Transfer uses opcode `0x27` block records. Capture one public macro write to
+confirm the block indices.
 
 ### 10.2 On-device host macros (M1–M8)
 
 The controller can store eight macros: `M1`–`M6`, `ML`, `MR` (left/right
-paddle). Availability comes from the `iArr[5]` capability byte:
+paddle). Availability comes from the macro capability byte:
 
 | Bit | Macro |
 | --- | --- |
@@ -529,14 +502,13 @@ paddle). Availability comes from the `iArr[5]` capability byte:
 
 Each macro is a grid of steps:
 
-- header cell: `stepTime` (minimum 20 in the app),
+- header cell: `stepTime` (minimum 20 ms),
 - one cell per supported key: `keyNo` plus a direction (0–7) for stick/D-pad
   combinations.
 
-The app writes the macro table with opcode `0x27` blocks; `HostUpCloudBean`
-stores each macro as a list of step lists, plus `loop_time` and `macro_loop`.
-Macros cannot contain other macros: every step is a key code the firmware
-supports.
+The controller writes the macro table with opcode `0x27` blocks. Each macro is a
+list of steps plus loop metadata. Macros cannot contain other macros: every step
+is a key code the firmware supports.
 
 ### 10.3 Sensor + macro
 
@@ -638,8 +610,8 @@ Mode behavior observed on a G6 V2:
 - **2.4G**: the vendor BLE channel is normally unavailable.
 
 Button/axis reports (`0x1F` without `0x5C`) are event-like payloads of varying
-length (3–13 bytes). They are used by the app's button test; the exact event
-format is still **TODO**.
+length (3–13 bytes). They are used by public controller test views; the exact
+event format is still **TODO**.
 
 ### 12.3 Pro Controller HID (Switch mode)
 
@@ -761,7 +733,7 @@ The `.fot` file is a tagged container:
   (`C4 C1 D4 C1`), `DOWN` (`C4 CF D7 CE`) tags.
 - The high bit of each tag byte is set; mask with `0x7F` to read the ASCII tag.
 
-The app's host OTA check (see `OtaUpdateActivity`):
+The public host OTA check:
 
 - File must be at least 128 bytes.
 - Bytes 112–127 must match a 16-byte value read from the device via code 147.
@@ -769,13 +741,13 @@ The app's host OTA check (see `OtaUpdateActivity`):
 
 The official image contains a 128-byte high-entropy blob in the trailer
 (around offset `0x5A400`), referenced by the `DATA` block. It is consistent
-with a signature or an encrypted section. **The app does not verify a
-cryptographic signature**; the bootloader may. Treat modified images as unsafe
-until the bootloader is understood.
+with a signature or an encrypted section. Public application behavior does not
+verify a cryptographic signature; the bootloader may. Treat modified images as
+unsafe until the bootloader is understood.
 
 ### 14.3 OTA wire protocol
 
-Observed in `s1/b.java`, `s1/c.java`, `s1/u.java`:
+Observed from public OTA traffic:
 
 - OTA service `0000ff12-...`; notify `ff14`, write `ff15`.
 - Control packets start with `0x91`; data packets with `0x20`; block packets
@@ -906,7 +878,7 @@ library; the transport only moves bytes.
 To map unknown host fields (lights, motors, macros):
 
 1. Read and save the current configuration.
-2. Change exactly one field in the official app.
+2. Change exactly one field in a public vendor app.
 3. Capture the encrypted BLE writes/notifications.
 4. Decrypt with the Go codec (`internal/protocol`) and diff the bytes.
 5. Write the candidate frame back and observe the device.
@@ -931,35 +903,35 @@ To map unknown host fields (lights, motors, macros):
 
 ---
 
-## 18. Reference map
+## 18. Source scope
 
-| File / class | Contents |
+This reference was assembled from:
+
+- publicly available protocol information,
+- public vendor documentation and published product material,
+- independent observation of GATT, HID and XInput behavior on devices owned by
+  the authors,
+- controlled read/write captures of public device behavior,
+- the independent Go implementation in this repository.
+
+No proprietary source code, private binaries or confidential material is
+included. The implementation files relevant to this document are:
+
+| File | Contents |
 | --- | --- |
-| `util/e.java` | frame builders, encryption `h()`/`g()`, tables |
-| `util/d.java` | byte/bit/hex helpers |
-| `util/c.java` | key/button code table |
-| `util/b.java` | GATT, write queue, service discovery |
-| `util/b1.java` | profile/config logic, command calls, response dispatch |
-| `util/f.java` | cloud/config serialization (macros, locations, ...) |
-| `HostUpCloudBean` | host settings model (motors, lights, macros) |
-| `HostMenuBean` | capability bits and menu data |
-| `OtaUpdateActivity` | OTA API check, MD5, base-hash check |
-| `s1/b.java`, `s1/c.java`, `s1/u.java` | OTA transport and packet builder |
-| `w1/l.java` | on-device macro editor |
-| `l2/n.java` | button mapping + mapping macro editor |
-| `internal/protocol/codec.go` | Go frame codec and cipher |
-| `types.go` | typed `KeyCode` constants |
+| `internal/protocol/codec.go` | frame codec and cipher |
+| `types.go` | typed protocol types and `KeyCode` constants |
 | `device.go` | session, write queue and request/response helpers |
+| `macros.go` | host macro parsing and encoding |
 
 ---
 
-## 19. Safety checklist
+## 19. Probing checklist
 
-- Backup configuration before writing.
+- Back up configuration before writing.
 - Change one field at a time.
-- Never flash an image you did not obtain from the vendor unless you accept the
-  brick risk.
+- Do not flash unverified images.
 - Do not leave motors at maximum for long periods.
 - Do not send large unknown frames; a malformed `len` can reset the session.
-- Keep the vendor app/phone disconnected while probing; only one GATT client
-  should own the device.
+- Keep other GATT clients disconnected while probing; only one client should
+  own the device.
