@@ -506,6 +506,17 @@ Each macro is a grid of steps:
 - one cell per supported key: `keyNo` plus a direction (0–7) for stick/D-pad
   combinations.
 
+The 3-byte macro header is:
+
+- byte 0: record size (`rows*5 + 2`),
+- bytes 1–2: 12-bit loop interval in 5 ms units (low byte, then the low nibble
+  of byte 2),
+- high nibble of byte 2: flags, preserved but not fully decoded.
+
+A zero loop interval runs the macro once. A non-zero interval repeats it after
+that delay; this was confirmed on hardware. The interval has a maximum of 4095
+units (20.475 s).
+
 The controller writes the macro table with opcode `0x27` blocks. Each macro is a
 list of steps plus loop metadata. Macros cannot contain other macros: every step
 is a key code the firmware supports.

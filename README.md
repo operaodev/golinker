@@ -25,7 +25,7 @@ For the complete protocol/RE reference, see [PROTOCOL.md](PROTOCOL.md).
 | Motors | `ReadMotorConfig`, `WriteMotorConfig`, `Rumble` | Four intensities plus optional host activation |
 | Inactivity shutdown | `MotorConfig.ShutdownAfter`, `SetShutdownAfter` | Implemented and persistence-tested |
 | Turbo/combo | `ReadTurboSettings`, `WriteTurboSettings` | Implemented and persistence-tested |
-| Macro M1–M6/ML/MR | `ReadMacroLayout`, `ReadMacro`, `WriteMacro` | Storage/readback verified; digital buttons and 8-way stick directions |
+| Macro M1–M6/ML/MR | `ReadMacroLayout`, `ReadMacro`, `WriteMacro` | Storage/readback verified; digital buttons, 8-way stick directions and repeat interval |
 | Lamplight | `ReadLights`, `WriteLights` | RGB, brightness, speed and breathing/fade |
 | Sensor calibration | `EnterSensorCalibration`, `CalibrateGyro` | Mode command and host bias calibration |
 | Device info/capabilities | `Info`, `Capabilities` | Implemented |
@@ -146,8 +146,10 @@ service is visible.
   physical control being bound to the macro slot. Each logical `MacroStep` is a
   hold followed by a neutral release row, so buttons and sticks are released
   between events. Steps can hold buttons, an 8-way left-stick direction, an
-  8-way right-stick direction, or any combination. The loop header bytes are
-  preserved but their semantics are not decoded.
+  8-way right-stick direction, or any combination. `Macro.Loop` is the repeat
+  interval in 5 ms units (12-bit); zero runs the macro once, and a non-zero value
+  repeats it after that delay. This behavior was confirmed on hardware. The high
+  nibble in `Macro.Flags` is preserved, but its remaining bits are not decoded.
 - **Gyroscope:** host bias calibration is implemented. Persistent sensitivity
   and radius for the Sensor `220` mapping are not decoded yet.
 - **Sensor calibration:** the controller still requires its physical

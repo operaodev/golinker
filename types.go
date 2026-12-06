@@ -305,9 +305,11 @@ type MacroStep struct {
 // order. The layout is controller-specific and is supplied by the application
 // or by a diagnostic run of the hardware test.
 type Macro struct {
-	Slot   int           `json:"slot"`
+	Slot int `json:"slot"`
+	// Loop is the repeat interval. Zero runs the macro once; a non-zero value
+	// repeats it after that delay. The wire field is 12 bits in 5 ms units.
 	Loop   time.Duration `json:"loop"`
-	Flags  byte          `json:"flags"`
+	Flags  byte          `json:"flags"` // high nibble of header byte 2; not fully decoded
 	Layout MacroLayout   `json:"layout,omitempty"`
 	Steps  []MacroStep   `json:"steps"`
 	Raw    []byte        `json:"-"`
