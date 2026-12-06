@@ -142,8 +142,9 @@ service is visible.
   firmware-dependent and are not a documented persistent feature.
 - **Curves:** stick/trigger raw curve bytes are preserved. The exact mapping to
   KeyLinker graph points is still being decoded.
-- **Macro playback:** storage/readback is verified; triggering depends on the
-  physical control being bound to the macro slot. Each logical `MacroStep` is a
+- **Macro playback:** storage/readback is verified when the firmware answers;
+  the check is best-effort and time-bounded. Triggering depends on the physical
+  control being bound to the macro slot. Each logical `MacroStep` is a
   hold followed by a neutral release row, so buttons and sticks are released
   between events. Steps can hold buttons, an 8-way left-stick direction, an
   8-way right-stick direction, or any combination. `Macro.Loop` is the repeat

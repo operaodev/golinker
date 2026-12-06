@@ -8,12 +8,13 @@ import (
 )
 
 const (
-	codeMacroRead  = 0xb5 // 0xB5 x(): payload [chunk, slot]
-	opMacroWrite   = 0x35 // m0(): packed, length tag=slot, seq tag=chunk
-	macroChunkSize = 15
-	macroWriteGap  = 150 * time.Millisecond
-	macroMaxKeys   = 24
-	macroTimeUnit  = 5 * time.Millisecond
+	codeMacroRead      = 0xb5 // 0xB5 x(): payload [chunk, slot]
+	opMacroWrite       = 0x35 // m0(): packed, length tag=slot, seq tag=chunk
+	macroChunkSize     = 15
+	macroWriteGap      = 150 * time.Millisecond
+	macroVerifyTimeout = 750 * time.Millisecond
+	macroMaxKeys       = 24
+	macroTimeUnit      = 5 * time.Millisecond
 )
 
 // ReadMacroRaw reads the raw on-device macro record for slot 0..7. The first
@@ -245,8 +246,6 @@ func EncodeMacro(m Macro, layout MacroLayout) ([]byte, error) {
 	return out, nil
 }
 
-// WriteMacroRaw sends an already encoded payload. Chunks use sequence tag =
-// chunk index and length tag = slot, matching the app's m0() calls.
 // stickWire maps a direction to its low-nibble wire value.
 func stickWire(d StickDirection) (byte, error) {
 	switch d {
@@ -299,6 +298,22 @@ func stickDirectionFromWire(v byte) (StickDirection, error) {
 	}
 }
 
+// writeMacroGap waits for the controller to commit the previous chunk.
+func (d *Device) writeMacroGap(ctx context.Context) error {
+	timer := time.NewTimer(macroWriteGap)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-d.done:
+		return ErrClosed
+	case <-timer.C:
+		return nil
+	}
+}
+
+// WriteMacroRaw sends an already encoded payload. Chunks use sequence tag =
+// chunk index and length tag = slot, matching the app's m0() calls.
 func (d *Device) WriteMacroRaw(ctx context.Context, slot int, payload []byte) error {
 	if slot < 0 || slot > 7 {
 		return fmt.Errorf("golinker: macro slot must be 0..7")
@@ -307,33 +322,26 @@ func (d *Device) WriteMacroRaw(ctx context.Context, slot int, payload []byte) er
 		return fmt.Errorf("golinker: empty macro payload")
 	}
 	for chunk := 0; len(payload) > 0; chunk++ {
-		n := len(payload)
-		if n > macroChunkSize {
-			n = macroChunkSize
-		}
+		n := min(len(payload), macroChunkSize)
 		part := append([]byte(nil), payload[:n]...)
 		payload = payload[n:]
 		if _, err := d.requestPackedTag(ctx, opMacroWrite, part, uint8(slot), uint8(chunk), true); err != nil {
 			return fmt.Errorf("golinker: macro chunk %d: %w", chunk, err)
 		}
-		// The controller needs time to commit one macro chunk before the next
-		// arrives. Without this gap the last chunks are sometimes dropped.
-		timer := time.NewTimer(macroWriteGap)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-d.done:
-			timer.Stop()
-			return ErrClosed
-		case <-timer.C:
+		// The controller needs time to commit one chunk before the next arrives.
+		// The final chunk is settled once after the loop.
+		if len(payload) > 0 {
+			if err := d.writeMacroGap(ctx); err != nil {
+				return err
+			}
 		}
 	}
-	return nil
+	// Let the controller commit the final chunk before the caller reads back.
+	return d.writeMacroGap(ctx)
 }
 
-// WriteMacro encodes and stores a host macro. It verifies the write when the
-// firmware answers the read-back; some controllers stop answering macro-read
+// WriteMacro encodes and stores a host macro. It verifies the write with a
+// short best-effort read-back; some controllers stop answering macro-read
 // chunks right after a write, which must not turn a successful save into an
 // error. A read-back that completes but differs still reports a failure.
 func (d *Device) WriteMacro(ctx context.Context, m Macro, layout MacroLayout) error {
@@ -345,18 +353,10 @@ func (d *Device) WriteMacro(ctx context.Context, m Macro, layout MacroLayout) er
 		return err
 	}
 
-	// Give the controller time to settle before asking it to read the record.
-	timer := time.NewTimer(macroWriteGap)
-	select {
-	case <-ctx.Done():
-		timer.Stop()
-		return ctx.Err()
-	case <-d.done:
-		timer.Stop()
-		return ErrClosed
-	case <-timer.C:
-	}
-	verifyCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	// WriteMacroRaw already waited for the final chunk to settle. Keep the
+	// read-back short: it is best-effort and must not delay a successful save
+	// when the firmware stops answering macro reads.
+	verifyCtx, cancel := context.WithTimeout(ctx, macroVerifyTimeout)
 	defer cancel()
 	raw, err := d.ReadMacroRaw(verifyCtx, m.Slot)
 	if err != nil {
