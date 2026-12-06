@@ -2,7 +2,7 @@
 
 ![GoLinker gopher](images/golinker-gopher.png)
 
-**GoLinker** is a reusable, clean-room Go implementation of the configuration
+**GoLinker** is a reusable, independent Go implementation of the configuration
 protocol used by **KeyLinker**-compatible gamepads. It exposes typed protocol
 operations while leaving discovery, connection ownership and UI concerns to the
 consuming application.
@@ -25,7 +25,7 @@ For the complete protocol/RE reference, see [PROTOCOL.md](PROTOCOL.md).
 | Motors | `ReadMotorConfig`, `WriteMotorConfig`, `Rumble` | Four intensities plus optional host activation |
 | Inactivity shutdown | `MotorConfig.ShutdownAfter`, `SetShutdownAfter` | Implemented and persistence-tested |
 | Turbo/combo | `ReadTurboSettings`, `WriteTurboSettings` | Implemented and persistence-tested |
-| Macro M1–M6/ML/MR | `ReadMacroLayout`, `ReadMacro`, `WriteMacro` | Storage and readback verified |
+| Macro M1–M6/ML/MR | `ReadMacroLayout`, `ReadMacro`, `WriteMacro` | Storage/readback verified; digital buttons and 8-way stick directions |
 | Lamplight | `ReadLights`, `WriteLights` | RGB, brightness, speed and breathing/fade |
 | Sensor calibration | `EnterSensorCalibration`, `CalibrateGyro` | Mode command and host bias calibration |
 | Device info/capabilities | `Info`, `Capabilities` | Implemented |
@@ -102,6 +102,20 @@ left := stickAxis.Apply2D(golinker.Vector2{X: rawX, Y: rawY})
 Use a separate processor per stream. Host-side processing is not stored in the
 controller.
 
+### Firmware status
+
+```go
+status, err := dev.CheckFirmware(ctx)
+if err == nil {
+    fmt.Println(status.LatestVersion, status.Updated)
+}
+```
+
+`CheckFirmware` reads `Info`, queries the KeyLinker product service for the
+published firmware and compares versions numerically. `FirmwareStatus.Release`
+includes the MD5, product name and download URL. OTA flashing itself is still
+documented in `PROTOCOL.md` but is **not implemented** by this library yet.
+
 ### Motor activation
 
 `Device.Rumble` requires an optional host implementation:
@@ -129,7 +143,11 @@ service is visible.
 - **Curves:** stick/trigger raw curve bytes are preserved. The exact mapping to
   KeyLinker graph points is still being decoded.
 - **Macro playback:** storage/readback is verified; triggering depends on the
-  physical control being bound to the macro slot.
+  physical control being bound to the macro slot. Each logical `MacroStep` is a
+  hold followed by a neutral release row, so buttons and sticks are released
+  between events. Steps can hold buttons, an 8-way left-stick direction, an
+  8-way right-stick direction, or any combination. The loop header bytes are
+  preserved but their semantics are not decoded.
 - **Gyroscope:** host bias calibration is implemented. Persistent sensitivity
   and radius for the Sensor `220` mapping are not decoded yet.
 - **Sensor calibration:** the controller still requires its physical
