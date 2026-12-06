@@ -247,10 +247,55 @@ func motorFromWire(data []byte) (MotorConfig, error) {
 	return m, nil
 }
 
-// MacroStep is one row of an on-device host macro.
+// StickDirection is one of the eight analog directions, or Neutral. Its zero
+// value is Neutral so existing callers keep writing centered sticks.
+type StickDirection uint8
+
+const (
+	StickNeutral StickDirection = iota
+	StickUp
+	StickUpRight
+	StickRight
+	StickDownRight
+	StickDown
+	StickDownLeft
+	StickLeft
+	StickUpLeft
+)
+
+// String names the direction.
+func (d StickDirection) String() string {
+	switch d {
+	case StickUp:
+		return "up"
+	case StickUpRight:
+		return "up-right"
+	case StickRight:
+		return "right"
+	case StickDownRight:
+		return "down-right"
+	case StickDown:
+		return "down"
+	case StickDownLeft:
+		return "down-left"
+	case StickLeft:
+		return "left"
+	case StickUpLeft:
+		return "up-left"
+	default:
+		return "neutral"
+	}
+}
+
+// MacroStep is one logical host-macro event: Buttons and stick directions are
+// held for Duration, then released and the sequence waits Pause before the next
+// event.
 type MacroStep struct {
-	Duration time.Duration `json:"duration"`
-	Buttons  []KeyCode     `json:"buttons"`
+	Duration   time.Duration  `json:"duration"`
+	Pause      time.Duration  `json:"pause"`
+	Buttons    []KeyCode      `json:"buttons"`
+	LeftStick  StickDirection `json:"left_stick"`
+	RightStick StickDirection `json:"right_stick"`
 }
 
 // Macro is an on-device macro (M1-M6/ML/MR).
