@@ -2,20 +2,20 @@
 
 ![GoLinker gopher](images/golinker-gopher.png)
 
-**GoLinker** is a reusable, independent Go implementation of the configuration
-protocol used by **KeyLinker**-compatible gamepads. It exposes typed protocol
-operations while leaving discovery, connection ownership and UI concerns to the
-consuming application.
+**GoLinker** is a reusable Go implementation of the configuration protocol used
+by **KeyLinker**-compatible gamepads. It exposes typed protocol operations while
+leaving discovery, connection ownership and UI concerns to the consuming
+application.
 
 The library is transport-agnostic: it works with BLE, a 2.4G receiver or any
 other link as long as the application provides the vendor frames through the
 small `Transport` interface.
 
-For the complete protocol/RE reference, see [PROTOCOL.md](PROTOCOL.md).
+For the protocol reference, see [PROTOCOL.md](PROTOCOL.md).
 
-## Features and KeyLinker equivalents
+## Features
 
-| KeyLinker screen / function | GoLinker API | Status |
+| Area | GoLinker API | Status |
 | --- | --- | --- |
 | Change Key | `ReadButtonMappings`, `WriteButtonMappings` | Implemented and persistence-tested |
 | Joystick range/reverse/exchange | `ReadStickSettings`, `WriteStickSettings` | Implemented; raw curve bytes preserved |
@@ -25,11 +25,11 @@ For the complete protocol/RE reference, see [PROTOCOL.md](PROTOCOL.md).
 | Motors | `ReadMotorConfig`, `WriteMotorConfig`, `Rumble` | Four intensities plus optional host activation |
 | Inactivity shutdown | `MotorConfig.ShutdownAfter`, `SetShutdownAfter` | Implemented and persistence-tested |
 | Turbo/combo | `ReadTurboSettings`, `WriteTurboSettings` | Implemented and persistence-tested |
-| Macro M1–M6/ML/MR | `ReadMacroLayout`, `ReadMacro`, `WriteMacro` | Storage/readback verified; digital buttons, 8-way stick directions and repeat interval |
-| Lamplight | `ReadLights`, `WriteLights` | RGB, brightness, speed and breathing/fade |
+| Macros | `ReadMacroLayout`, `ReadMacro`, `WriteMacro` | Digital buttons, 8-way stick directions and repeat interval |
+| Lighting | `ReadLights`, `WriteLights` | RGB, brightness, speed and breathing/fade |
 | Sensor calibration | `EnterSensorCalibration`, `CalibrateGyro` | Mode command and host bias calibration |
 | Device info/capabilities | `Info`, `Capabilities` | Implemented |
-| Live IMU | `StartSensor`, `SensorFrame` | BLE `0x5C` or HID `0x30`, depending on visible service |
+| Live IMU | `StartSensor`, `SensorFrame` | BLE `0x5C` or HID `0x30`, depending on the visible service |
 | Change Key to Sensor (`220`) | Button mapping `KeySensor` | Mapping implemented; sensitivity/radius pending |
 
 ## Installation
@@ -78,6 +78,20 @@ layout, _ := dev.ReadMacroLayout(ctx)
 Always read first, preserve unknown fields, write, re-read and restore when the
 operation is diagnostic.
 
+### Compatibility checks
+
+Compatibility is decided from the advertised GATT service UUIDs. No connection
+is needed:
+
+```go
+if golinker.IsCompatible(advertisedServiceUUIDs) {
+    // The device exposes a compatible configuration service.
+}
+```
+
+For a single UUID, use `golinker.IsCompatibleService(uuid)`. The helper only
+inspects advertisement data; connecting remains the application's decision.
+
 ### Analog processing
 
 `AxisProcessor` is shared by joysticks, triggers and gyroscope data:
@@ -111,10 +125,10 @@ if err == nil {
 }
 ```
 
-`CheckFirmware` reads `Info`, queries the KeyLinker product service for the
+`CheckFirmware` reads `Info`, queries the product firmware service for the
 published firmware and compares versions numerically. `FirmwareStatus.Release`
-includes the MD5, product name and download URL. OTA flashing itself is still
-documented in `PROTOCOL.md` but is **not implemented** by this library yet.
+includes the hash, product name and download URL. OTA flashing is not
+implemented by this library.
 
 ### Motor activation
 
@@ -125,9 +139,9 @@ dev, _ := golinker.Open(ctx, transport, golinker.WithActivator(myRumble))
 err := dev.Rumble(ctx, 0.7, 0.7, 800*time.Millisecond)
 ```
 
-The KeyLinker GATT protocol stores motor intensity but does not expose a
-verified "vibrate now" command. The hardware test uses HID or XInput when that
-service is visible.
+The configuration protocol stores motor intensity. It does not expose a
+"vibrate now" command. Host activation uses HID or XInput when the controller
+exposes one of those services.
 
 ## Hardware behavior and limitations
 
@@ -137,40 +151,40 @@ service is visible.
   capability bit alone is not treated as proof.
 - **Motors:** XInput/HID expose left/right rumble channels; the four firmware
   intensities are grouped as `L+LQ` and `R+RQ`.
-- **Lighting:** up to four zones fit in the payload, but the tested G6 V2
-  displays a single physical colour group. Fast blink/colour-swap effects are
-  firmware-dependent and are not a documented persistent feature.
+- **Lighting:** up to four zones fit in the payload. Fast blink and colour-swap
+  effects are firmware-dependent and are not documented as persistent features.
 - **Curves:** stick/trigger raw curve bytes are preserved. The exact mapping to
-  KeyLinker graph points is still being decoded.
-- **Macro playback:** storage/readback is verified when the firmware answers;
-  the check is best-effort and time-bounded. Triggering depends on the physical
-  control being bound to the macro slot. Each logical `MacroStep` is a
+  UI graph points is still being decoded.
+- **Macro playback:** storage and readback are verified when the firmware
+  answers; the check is best-effort and time-bounded. Triggering depends on the
+  physical control being bound to the macro slot. Each logical `MacroStep` is a
   hold followed by a neutral release row, so buttons and sticks are released
-  between events. Steps can hold buttons, an 8-way left-stick direction, an
-  8-way right-stick direction, or any combination. `Macro.Loop` is the repeat
-  interval in 5 ms units (12-bit); zero runs the macro once, and a non-zero value
-  repeats it after that delay **until the macro control is pressed again**. This
-  behavior was confirmed on hardware. The high nibble in `Macro.Flags` is
+  between events. `Macro.Loop` is the repeat interval in 5 ms units (12-bit);
+  zero runs the macro once, and a non-zero value repeats it after that delay
+  until the macro control is pressed again. The high nibble in `Macro.Flags` is
   preserved, but its remaining bits are not decoded.
 - **Gyroscope:** host bias calibration is implemented. Persistent sensitivity
   and radius for the Sensor `220` mapping are not decoded yet.
 - **Sensor calibration:** the controller still requires its physical
   confirmation sequence.
 
-## Hardware tests
+## Testing with your controller
 
-Hardware validation is a Go integration test, not a CLI.
+Hardware validation is a Go integration test, not a CLI. It loads `.env` from
+the module root; `.env` is gitignored.
 
-```text
-hardware_windows_test.go
-```
+### 1. Prepare the controller
 
-The `_windows_test.go` suffix excludes it on other operating systems. It loads
-`.env` from the module root. Create `.env` locally (it is gitignored):
+1. Pair or connect the controller to the computer.
+2. If the configuration service is not visible, try the mode or cable the
+   vendor documents for that model.
+3. Note the advertised device name or its address from your Bluetooth tooling.
+
+### 2. Create `.env`
 
 ```env
 GOLINKER_HARDWARE=true
-GOLINKER_DEVICE_NAME=G6V2_APP
+GOLINKER_DEVICE_NAME=My Controller
 GOLINKER_DEVICE_ADDRESS=
 GOLINKER_SCAN_TIMEOUT=10s
 GOLINKER_ALLOW_WRITES=false
@@ -202,22 +216,53 @@ GOLINKER_TEST_LIGHTS4=false
 GOLINKER_TEST_LIGHTFX=false
 ```
 
-Run normal and hardware tests:
+### 3. Run read-only checks
 
 ```powershell
-go test ./...
 go test -run TestHardware -v .
+```
+
+This reads services, device info, capabilities and the enabled configuration
+blocks. It does not write until `GOLINKER_ALLOW_WRITES=true`.
+
+### 4. Run write and persistence checks
+
+```powershell
+# Backs up, writes, re-reads and restores configuration.
+$env:GOLINKER_ALLOW_WRITES="true"
+go test -run TestHardware -v .
+
+# Disconnects and reconnects to verify persistence.
+$env:GOLINKER_TEST_PERSIST="true"
 go test -run TestHardwarePersistence -v .
 ```
 
-With `GOLINKER_ALLOW_WRITES=true` the tests write and restore configuration.
-Persistence runs a disconnect/reconnect cycle. Live stick/trigger/gyro tests
-require physical movement and `GOLINKER_REQUIRE_MOTION=true` to fail when no
-movement is detected.
+Keep writes disabled unless you are testing a controller you can reconfigure.
+The tests restore the previous values, but a power loss during a write can
+leave a partial record.
 
-HID vendor/product IDs are detected from the connected HID collections; XInput
-is detected by service availability. No VID/PID environment variables are
-needed.
+### 5. Run physical interaction tests
+
+Enable the relevant flags and follow the prompts printed by the test:
+
+```env
+GOLINKER_TEST_BUTTONS=true
+GOLINKER_TEST_STICKS=true
+GOLINKER_TEST_TRIGGERS=true
+GOLINKER_TEST_GYROMOTION=true
+GOLINKER_REQUIRE_MOTION=true
+```
+
+The test prints which control to move or press and how long it waits. HID and
+XInput availability are detected from the connected device; no VID/PID
+environment variables are needed.
+
+Hardware tests are skipped unless `GOLINKER_HARDWARE=true`. Unit tests run
+without a controller:
+
+```powershell
+go test ./...
+```
 
 ## License
 

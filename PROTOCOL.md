@@ -1,948 +1,193 @@
-# KeyLinker BLE Protocol — Reverse-Engineering Notes
+# KeyLinker-Compatible Controller Protocol
 
 [Back to README](README.md)
 
-> Historical note: mode names below (Xbox, Switch, Touch, etc.) describe
-> observed firmware identities. The library and hardware test do **not** use
-> those labels to decide functionality; they inspect visible GATT services,
-> HID report IDs, IMU streams and XInput availability instead.
+This document describes the wire protocol implemented by `golinker`. It covers
+the stable parts the library relies on and how the Go API maps to them. It is
+transport-agnostic: the application owns discovery, pairing and the BLE/HID
+connection, while `golinker` builds and parses the configuration frames.
 
-This document is the technical reference for `golinker`, an independent Go
-implementation of the configuration protocol used by **KeyLinker**-compatible
-controllers.
+## 1. Transport
 
-It is based only on publicly available protocol information, public vendor
-documentation and independent observations of real devices. No proprietary
-source code, private binaries or confidential material is included.
-
-> Status: the codec, device information, lighting, motors, persistent
-> stick/trigger settings, Change Key, turbo, inactivity shutdown, host macros
-> and HID IMU have been validated on hardware. Remaining gaps are listed in the
-> Known unknowns section, notably exact UI graph-point curves, persistent gyro
-> sensitivity/radius and some OTA internals. Everything marked **TODO** still
-> needs a capture or further public observation before it is relied on.
-
----
-
-## 1. TL;DR
-
-A KeyLinker-compatible controller is configured over a vendor BLE GATT service:
+Compatible controllers expose a configuration service over GATT:
 
 ```text
 Service    d7f010e0-660d-46e9-96c3-19c4148bdab5
 Write      d7f010e1-660d-46e9-96c3-19c4148bdab5
 Notify     d7f010e2-660d-46e9-96c3-19c4148bdab5
-```text
+```
 
-Every request is a small binary frame:
+Some devices expose the alternate service:
+
+```text
+Service    00010203-0405-0607-0809-0a0b0c0d1912
+Characteristic 00010203-0405-0607-0809-0a0b0c0d2b12
+```
+
+A client should:
+
+- Enable notifications before sending the first request.
+- Keep one configuration client per device.
+- Serialize writes; the protocol correlates responses by sequence number.
+- Retry transient discovery/connection failures.
+- Request a larger MTU when the platform allows it.
+
+The library does not scan or connect. The application provides an already
+subscribed channel through the `Transport` interface.
+
+## 2. Frame format
+
+A plaintext frame is:
 
 ```text
 [opcode] [len] [seq] [rand] [payload...] [checksum]
-```text
-
-The frame is XOR/table-encrypted before being written, and notifications are
-decrypted with the inverse routine. There is no external key; the transform uses
-fixed constants observable in public protocol information and device traffic.
-
-Typical session:
-
-1. Connect, subscribe to notifications.
-2. `0x16 [03 DF A9 01]` — handshake.
-3. Read device info: `0x91` (code 145), response opcode `0x19`.
-4. Read/write configuration codes (buttons, macros, lights, motors, ...).
-5. For the live sensor: `0x1B [02 DF AB]`, then poll `0x1D [05 DF AB 00 0A 00]`
-   every 750 ms. In Touch mode the device emits `0x1F` frames with marker
-   `0x5C` and six little-endian `int16` values (accelerometer + gyroscope).
-
-Modes matter:
-
-| Mode | Gamepad to PC | Raw gyro | App BLE channel |
-| --- | --- | --- | --- |
-| APP / Touch | no (vendor HID/touch) | **yes**, `0x1F/0x5C` | yes |
-| PC / Xbox | **yes** (XInput) | no | yes, config + button reports |
-| 2.4G dongle | yes (XInput) | no | normally unavailable |
-| Switch / Pro Controller | HID gamepad, not XInput | HID `0x30` if host enables IMU | yes, but no `0x5C` |
-
----
-
-## 2. Device identities and modes
-
-The G6 V2 exposes several Bluetooth identities derived from one base address.
-Observed addresses differ only in the last byte before the base:
-
-| Suffix | Windows name | Role |
-| --- | --- | --- |
-| `E9` | `Pro Controller` | Switch/Pro Controller HID |
-| `EA` | `Xbox Wireless Controller` | Xbox/XInput profile |
-| `EC` | `G6 V2_Touch` | Touch/vendor HID |
-| `ED` | `G6V2_APP` | KeyLinker vendor BLE (configuration + telemetry) |
-
-The mode switch/firmware determines which profiles are active. The vendor BLE
-identity can coexist with the Xbox/Touch/Pro Controller identities: the app
-channel remains usable for configuration while the controller is a gamepad.
-This does **not** make the raw IMU available in Xbox mode; the firmware only
-emits the `0x5C` sensor report in Touch/APP mode.
-
-A 2.4G dongle normally occupies the radio and the vendor BLE channel is not
-available.
-
----
-
-## 3. BLE transport
-
-### 3.1 Primary configuration channel
-
-| Role | UUID |
-| --- | --- |
-| Service | `d7f010e0-660d-46e9-96c3-19c4148bdab5` |
-| Write | `d7f010e1-660d-46e9-96c3-19c4148bdab5` |
-| Notify | `d7f010e2-660d-46e9-96c3-19c4148bdab5` |
-| CCCD | `00002902-0000-1000-8000-00805f9b34fb` |
-
-- The app requests MTU 517 and enables notifications on `e2`.
-- Each frame is encrypted and written whole to `e1`.
-- Notifications are decrypted and matched to requests by `seq`.
-
-### 3.2 Secondary channel
-
-| Role | UUID |
-| --- | --- |
-| Service | `00010203-0405-0607-0809-0a0b0c0d1912` |
-| Characteristic | `00010203-0405-0607-0809-0a0b0c0d2b12` |
-
-Some devices expose this instead of the `d7f010e0` service. A robust client
-should try the primary service first and fall back to this channel.
-
-### 3.3 OTA channels
-
-- `0000ff12-...` service, notify `0000ff14-...`, write `0000ff15-...`.
-- `2de516f1-50f5-45d5-a1b2-c3565de543ae` service with `...f2`, `...f3` notify
-  and `...f4` write.
-
-OTA is separate from configuration and is documented in §14.
-
-### 3.4 Practical BLE notes
-
-- Only one GATT client should own the characteristics. Close KeyLinker on the
-  phone, browser tabs and other probes before connecting.
-- Windows may cache the GATT database; use uncached service/characteristic
-  discovery when possible and retry on transient failures.
-- Web Bluetooth requires a secure context (`https://` or `http://localhost`).
-- Writes may need write-with-response; fall back to write-without-response only
-  if the characteristic does not support responses.
-- After changing modes, the first connection attempt can fail; retry after a
-  short delay.
-
----
-
-## 4. Frame format
-
-### 4.1 General shape
-
-```text
-plaintext:  [opcode] [len] [seq] [rand] [payload...] [checksum]
-               1B      1B    1B    1B       N           1B
-on air:     encrypt(plaintext)
-```text
-
-- `checksum` is a folding checksum over a 256-byte S-box:
-
-  ```text
-  v = 0
-  for b in bytes_before_checksum:
-      v = SBOX[(v ^ b) & 0xFF]
-  ```
-
-- `len` and `seq` depend on the frame variant.
-- `rand` is a per-frame random byte in the app; the device tolerates fixed
-  values (useful for reproducible tests).
-
-### 4.2 Header variants
-
-**a) Simple** — most commands:
-
-```text
-len = payload.length + 5
-seq = K()
-```text
-
-`K()` is a counter (`f2741b`); for `i = ++counter`:
-
-```text
-seq = (i % 2 == 0) ? (i % 128) + 128 : i % 128
-```text
-
-**b) Block** — bulk transfers (`V`, `X`, `Z`, `i0`, `j0`, `h0`, `v0`, `t0`,
-`k0`, `l0`, `o0`, `n0`, `p0`, `q0`, `s0`, `r0`, `W`, `u0`, `x0`):
-
-```text
-len = 0x80 | ((block & 3) << 5) | ((payload.length + 5) & 0x1F)
-seq = ((c % 2) << 7) | (((block >> 2) & 0xF) << 3) | (c % 8)
-```text
-
-where `block` is the transfer block index and `c` the session counter.
-
-**c) Packed** — `o0`, `n0`, `p0`, `q0`, `k0`, `l0`, and `m0`:
-
-```text
-len = ((tag & 7) << 5) | (payload.length + 5)
-seq = ((c % 2) << 7) | (tag4 << 3) | (c % 8)
-```text
-
-`tag` cycles `7,6,5,...,0`; `m0` uses the macro slot as the length tag and the
-chunk index as `tag4`. Do **not** force bit 7 here: the earlier JS note was
-wrong, and the hardware ignores macro writes encoded that way. Observed packed
-frames concatenate the three-bit tag and five-bit length.
-
-**d) Special sequence** — `f()`:
-
-```text
-seq = parseInt((c%2) + bin(i5,4).substring(3,7) + bin(i5,4).substring(0,3), 2)
-```text
-
-A `D()` variant uses the same idea and is selected when `j0.f2777j` is set.
-
-### 4.3 Encryption
-
-The observed frame transform uses:
-
-- a 256-byte S-box for the checksum,
-- a 15-byte XOR table (`K4`),
-- 40 bytes arranged as two 20-byte blocks (`K5`).
-
-Encryption (all arithmetic mod 256):
-
-```text
-b2 = in[2]; b3 = in[3]; s = b2 + b3
-out[0] = in[0] ^ (s - 154)
-out[1] = in[1] ^ (s + 155)
-out[2] = (b2 - 173) ^ b3
-out[3] = (b3 + 191) ^ 219
-for i = 4 .. n-2:
-    out[i] = in[i] ^ (s - K4[i-4])
-out[n-1] = in[n-1]
-off = (out[3] & 2) * 10          // 0 or 20
-for i = 0 .. n-1:
-    out[i] ^= K5[off + i]
-```text
-
-Decryption reverses the process: XOR with the selected `K5` block, reconstruct
-`b3`, `b2`, `s`, undo the header, then XOR the payload. There is no state or
-external key; the transform is fully reversible. The Go implementation in
-[`internal/protocol/codec.go`](internal/protocol/codec.go) is round-tripped over
-thousands of frames in the unit tests.
-
-### 4.4 Frame examples
-
-Handshake (plaintext):
-
-```text
-16 09 01 42 03 DF A9 01 <checksum>
-```text
-
-Start test stream (`g0()`):
-
-```text
-1B 08 82 42 02 DF AB <checksum>
-```text
-
-Poll (`f0(0)`):
-
-```text
-1D 0B 03 42 05 DF AB 00 0A 00 <checksum>
-```text
-
-Read device info (code 145, empty payload):
-
-```text
-91 05 01 42 <checksum>
-```text
-
-Live sensor notification (decrypted):
-
-```text
-1F 14 B0 A7 0E 00 5C 36 EF 4B 13 B5 1A 06 00 FD FF 01 00 94
-```text
-
-`len = 0x14` (20 bytes). Payload is 15 bytes. See §12.
-
----
-
-## 5. Session and command flow
-
-1. Connect and subscribe to notifications.
-2. Send handshake: opcode `0x16`, payload `[03 DF A9 01]`. The device replies
-   with `0x19` carrying `[02 DF AA]`.
-3. Optionally send `0x16 [03 DF A9 02]`; the exact purpose is unclear, but both
-   handshake variants are observed in public traffic.
-4. Ping/read: `0x91` with an empty payload reads code 145 (device info).
-5. Requests and responses:
-   - Requests use their own opcode (often the configuration code number).
-   - Responses are opcode `0x19`; `seq` echoes the request.
-   - A client maps `seq` to the requested code and keeps the response payload.
-6. Polling: in test/live flows the controller receives `0x1D [05 DF AB 00 0A 00]`
-   every ~750 ms.
-7. Disconnect or mode change: stop polling, release notifications, close the
-   GATT connection. Retry with backoff on transient errors.
-
-A robust client should:
-
-- Correlate responses by `seq` with a timeout (2 s is a reasonable default).
-- Ignore unexpected `0x19` frames instead of treating them as errors.
-- Serialize writes (one in flight at a time) and queue frames.
-- Reconnect and re-handshake after a disconnect; configuration state may need
-  to be re-read.
-
----
-
-## 6. Device information (code 145)
-
-Request:
-
-```text
-opcode 0x91
-payload []
-```text
-
-Response (`0x19`):
-
-```text
-payload = [07, vidHi, vidLo, pidHi, pidLo, verMajor, verMinor, flags]
-```text
-
-Interpretation from observed public behavior:
-
-- `vid` = hex of `vidHi` + `vidLo` (e.g. `10 06` -> `"1006"`).
-- `pid` = hex of `pidHi` + `pidLo` (e.g. `20 13` -> `"2013"`).
-- Firmware version = `hex(verMajor) + "." + hex(verMinor)` (e.g. `01 13` ->
-  `"1.13"`).
-- `flags` is an 8-bit MSB-first string:
-  - bits 4–7: model number,
-  - bit 3: sensor/gyro capability,
-  - bits 0–2: `new_2_ver` behavior.
-
-Example from a G6 V2:
-
-```text
-payload = 07 10 06 20 13 01 13 52
-VID=1006  PID=2013  version=1.13  model=2  sensor=1  new_2_ver=2
-```text
-
-Code 147 is a larger firmware/hash/info record read in chunks. The OTA flow
-accumulates it into 16+ bytes and compares it with a field in the firmware
-container (see §14). The exact record layout is still **TODO**.
-
-### 6.1 Configuration codes
-
-Configuration "codes" (small records) are read by sending a frame whose opcode
-is the code number and whose payload is empty or an index. The response is
-`0x19`.
-
-Observed code numbers and roles:
-
-| Code | Role / notes |
-| --- | --- |
-| 145 | device info (verified) |
-| 147 | firmware/hash info, multi-block (partially known) |
-| 152 | rocker/axis-related config |
-| 154 | trigger-related config |
-| 164–168 | host settings block |
-| 176–183 | host settings block |
-| 49–55 | other host settings |
-| 177, 178 | live/test caches used by the app |
-
-The exact field layout inside each code is **TODO**. Observed controller
-settings map to the high-level model in §8. Read a code first, modify one field,
-write it back, and compare with a traffic capture.
-
----
-
-## 7. Configuration model
-
-### 7.1 Button mapping
-
-A physical button is mapped to up to two simultaneous key codes:
-
-- `buttonOne`, `buttonTwo` — codes from the key table (§9), `0` = none.
-- `x`, `y` — touchscreen coordinates (0–1200 × 0–2200) for Touch mapping.
-- `sensitivity`, `radius` — for stick/touch ranges.
-- `hasTooble`, `toobleKeepTime`, `toobleIntervalTime` — turbo.
-- `hasPressGun`, `press_intensity`, `press_frequency` — rapid-fire/aim assist.
-- `hasSlideScreen`, `waitTime1`, `durationTime1`, `waitTime2`, `durationTime2`,
-  `buttonTwoX/Y`, `isSlideRepeat`, `isSlideSynchronization` — swipe gestures.
-- `isHasMacro`, `isRepeatMacro`, `isSynchronizationMacro`,
-  `isReleaseTiggerMacro`, `macroBeanArrayList` — macro (see §10).
-- `buttonOne/Two` are sent together in the 5-byte mapping record
-  (`getButtonByteData()`), so a chord is a single HID/BLE report.
-
-A button can be a chord of two existing key codes. There is no field for a new
-"virtual" key: every output must be a code the firmware already understands.
-
-### 7.2 Host configuration model
-
-The observed public configuration model mirrors the on-device settings:
-
-- stick directions and L3D/R3D — stick swap.
-- trigger ranges.
-- motors — left/right intensity, shock level and off-time.
-- turbo data.
-- lighting — up to four zones, each with its parameters.
-- macros — M1–M6, ML, MR, loop-time metadata and loop mode.
-- change key — remapping pairs.
-
-Capability bits expose which menus the controller supports: rockers, triggers,
-motors, turbo, macros, lighting, EQ, NFC and others.
-
-The exact BLE wire encoding of these host settings is **TODO**. The commands
-are in the `0x90..0xB7` family, often with `[i]` or `[i, j]` payloads. Capture a
-single public UI change and diff the frames to map a field.
-
----
-
-## 8. Lighting
-
-### 8.1 App-level model
-
-The public lighting model exposes:
-
-- light index (1–4),
-- RGB values,
-- brightness,
-- effect speed,
-- two unknown/effect flag bytes (breathing and mode).
-
-### 8.2 BLE encoding
-
-Lighting is written through the host configuration path. The exact code IDs and
-payload layout are **TODO**; likely candidates are the host settings codes
-listed in §6.1 and the `0x90..0xB7` commands with one/two-byte payloads.
-
-Method to close it:
-
-1. Connect and back up the current host config.
-2. Change exactly one field (for example red from 0 to 255) and save.
-3. Capture and decrypt the notifications/writes, then diff.
-4. Correlate the changed bytes with the lighting fields.
-5. Verify by writing the same frame back and observing the LED.
-
-Do not spam lighting writes; some firmwares reset the LED controller if writes
-arrive too quickly.
-
----
-
-## 9. Vibration / motors
-
-### 9.1 App-level model
-
-The public motor model exposes:
-
-- left/right motor intensity,
-- left/right "shock" or rumble intensity,
-- off-time between effects.
-
-Motor capability bits 1–4 describe left top, left bottom, right top and right
-bottom. The host UI has two motor blocks, each with intensity and shock controls.
-
-### 9.2 BLE encoding
-
-The motor settings are part of the host configuration; the exact code IDs and
-payload bytes are **TODO**. Use the same capture/diff method as lighting.
-
-### 9.3 Mode differences
-
-- Xbox/PC mode uses conventional ERM rumble and is usually the strongest.
-- Switch/Pro Controller mode uses HD-rumble-style packets and is often weaker
-  on third-party controllers.
-- Steam's "Rumble Intensity" setting may or may not apply to a third-party
-  Switch Pro; the firmware can cap it.
-- KeyLinker's motor settings are the most direct way to change the firmware's
-  output level.
-- Limit continuous rumble to avoid overheating the motors.
-
----
-
-## 10. Macros
-
-There are two independent macro systems.
-
-### 10.1 Mapping macro (client-side, per physical button)
-
-The public mapping model describes:
-
-- two output button codes copied from the physical button for every step,
-- touch coordinates for the step,
-- wait and duration timing in 15 ms units (0 is encoded as 4),
-- per-step repeat and left/right-stick bond flags,
-- whether the source mapping was a single button.
-
-Maximum 16 steps. All steps reuse the button's own key code(s); the macro is a
-timed sequence of that action, not an arbitrary sequence of different keys.
-
-Serialization uses a flags byte, per-step timing, repeat flags and stick-bond
-flags, plus packed 12-bit X/Y touch coordinates.
-
-Transfer uses opcode `0x27` block records. Capture one public macro write to
-confirm the block indices.
-
-### 10.2 On-device host macros (M1–M8)
-
-The controller can store eight macros: `M1`–`M6`, `ML`, `MR` (left/right
-paddle). Availability comes from the macro capability byte:
-
-| Bit | Macro |
-| --- | --- |
-| 7 | M1 |
-| 6 | M2 |
-| 5 | M3 |
-| 4 | M4 |
-| 3 | M5 |
-| 2 | M6 |
-| 1 | ML |
-| 0 | MR |
-
-Each macro is a grid of steps:
-
-- header cell: `stepTime` (minimum 20 ms),
-- one cell per supported key: `keyNo` plus a direction (0–7) for stick/D-pad
-  combinations.
-
-The 3-byte macro header is:
-
-- byte 0: record size (`rows*5 + 2`),
-- bytes 1–2: 12-bit loop interval in 5 ms units (low byte, then the low nibble
-  of byte 2),
-- high nibble of byte 2: flags, preserved but not fully decoded.
-
-A zero loop interval runs the macro once. A non-zero interval repeats it after
-that delay and **keeps repeating until the macro control is pressed again**; this
-was confirmed on hardware. The interval has a maximum of 4095 units (20.475 s).
-
-The controller writes the macro table with opcode `0x27` blocks. Each macro is a
-list of steps plus loop metadata. Macros cannot contain other macros: every step
-is a key code the firmware supports.
-
-### 10.3 Sensor + macro
-
-The "Sensor" function is a special output code (`220`) used as a second key.
-The firmware consumes it and applies gyro to the right stick; it is not a macro
-step and cannot be nested into a macro.
-
----
-
-## 11. Key/button codes
-
-The codes are exposed as typed `KeyCode` constants in
-[`types.go`](types.go), from `KeyA` to `KeyNone`. Summary:
-
-| Range | Meaning |
-| --- | --- |
-| `0x01–0x04` | A, B, X, Y |
-| `0x05–0x08` | LB, RB, LT, RT |
-| `0x09–0x0C` | SELECT, START, L3, R3 |
-| `0x0D–0x10` | D-pad down/up/right/left |
-| `0x11` | HOME |
-| `0x12–0x13` | L3D/R3D |
-| `0x14–0x17` | L4, R4, L5, R5 |
-| `0x18–0x1B` | ML, MR, MC, M |
-| `0x1C–0x27` | F1–F12 |
-| `0x28–0x31` | 1–9, 0 |
-| `0x32–0x3B` | QWERTYUIOP |
-| `0x3C–0x44` | ASDFGHJKL |
-| `0x45–0x4B` | ZXCVBNM |
-| `0x4C–0x56` | ESC, TAB, CAPS, LSHIFT, LCTRL, LALT, SPACE, RALT, RCTRL, RSHIFT, LENTER |
-| `0x57–0x5A` | arrows |
-| `0x5B` | RENTER |
-| `0x5F–0x6C` | CAP, TOOUBLE, ML2/MR2, MODLE, FN, SL/SR, M1–M6 |
-| `220` (`0xDC`) | sensor/gyro modifier |
-| `2048` | null key icon |
-
-Some modes swap `0x18 ↔ 0x92`, `0x19 ↔ 0x93`, `0x1B ↔ 0x9B`.
-
----
-
-## 12. Gyroscope / sensor
-
-### 12.1 Capability and mapping
-
-- The sensor capability bit is in device info `flags` (§6).
-- The "Sensor" output code is `220`. It is usually assigned as `buttonTwo`:
-  while the mapped button is held, the firmware uses the gyro as an aiming
-  input (internally it drives the right stick in PC mode or the touch mapping
-  in Touch mode).
-- Sensitivity and radius are part of the button mapping.
-
-### 12.2 Live sensor report over BLE (Touch/APP mode)
-
-In Touch mode, after starting the test stream, the controller emits opcode
-`0x1F` frames whose payload has marker `0x5C`:
-
-```text
-frame:   1F 14 <seq> <rand> 0E 00 5C <12 bytes> <checksum>
-payload: [0E] [00] [5C] [axLo axHi ayLo ayHi azLo azHi gxLo gxHi gyLo gyHi gzLo gzHi]
-```text
-
-- Frame length 20, payload length 15.
-- `payload[0] = 0x0E` (length - 1), `payload[1] = 0x00`.
-- `payload[2] = 0x5C` identifies the IMU report.
-- Six little-endian signed 16-bit values at frame indices 7..18
-  (`payload[3..14]`): accelerometer X, Y, Z, then gyroscope X, Y, Z.
-- The first three values sit around ±4000 at rest (gravity); the last three
-  are near 0 at rest. Example capture:
-
-```text
-frame:  1F 14 B0 A7 0E 00 5C 36 EF 4B 13 B5 1A 06 00 FD FF 01 00 94
-values: accel=(-4298, 4939, 6837)  gyro=(6, -3, 1)
-```text
-
-Start/stream sequence that works on a G6 V2 (Touch mode):
-
-```text
-F   0x16 [03 DF A9 01]                 handshake
-g0  0x1B [02 DF AB]                    start test/stream
-poll 0x1D [05 DF AB 00 0A 00]          every 750 ms
-```text
-
-Related commands observed:
-
-| Command | Opcode | Payload | Observed effect |
-| --- | --- | --- | --- |
-| `d0()` | `0x1D` | `[03 DF AB 10]` | sensor-test mode / button reports |
-| `e0(x)` | `0x1B` | `[03 DF AB x]` | variant of the test stream |
-| `O()` | `0x1C` | `[02 DF AC]` | host/test mode |
-| `N()` | `0x1E` | `[02 DF AC]` | related host command |
-
-Mode behavior observed on a G6 V2:
-
-- **Touch/APP**: `0x1F/0x5C` sensor frames at roughly 50 Hz.
-- **PC/Xbox**: the app BLE channel is present, and `0x1F` button/axis frames
-  arrive, but **no `0x5C` sensor frames** were observed.
-- **Switch/Pro Controller**: the app BLE channel is present but no `0x5C`;
-  the IMU is exposed through HID report `0x30` instead (see §12.3).
-- **2.4G**: the vendor BLE channel is normally unavailable.
-
-Button/axis reports (`0x1F` without `0x5C`) are event-like payloads of varying
-length (3–13 bytes). They are used by public controller test views; the exact
-event format is still **TODO**.
-
-### 12.3 Pro Controller HID (Switch mode)
-
-A Switch Pro Controller (or a clone in that mode) exposes a HID input report:
-
-- Report ID `0x30`, 49 bytes (Windows APIs may return a 362-byte buffer with
-  padding).
-- Accelerometer at bytes 13–18 (three `int16` LE).
-- Gyroscope at bytes 19–24 (three `int16` LE).
-- The first IMU sample is enough for most tools.
-- Report ID `0x3F` is a simple HID report (buttons/sticks) **without IMU**.
-
-The IMU report must be enabled by the host. Steam Input does this when the
-active layout uses the gyro. If the layout does not reference gyro, Steam tells
-the firmware to disable the IMU. A Steam "Desktop Layout" with a gyro binding
-(Always On, or a button) keeps `0x30` active in the background; this has been
-verified to survive window switches.
-
-Attempts to send the Nintendo init subcommands from a normal Windows HID
-handle may fail with "invalid parameter" (the output report is not exposed);
-in that case, let Steam/BetterJoy/an emulator initialize the controller.
-
-Minimal C# read (HidSharp):
-
-```csharp
-var dev = DeviceList.Local.GetHidDevices(0x057E, 0x2009).First();
-using var stream = dev.Open();
-stream.ReadTimeout = 1500;
-var buf = new byte[dev.GetMaxInputReportLength()];
-int n = stream.Read(buf, 0, buf.Length);
-if (n >= 25 && buf[0] == 0x30) {
-    short gx = (short)(buf[19] | (buf[20] << 8));
-    short gy = (short)(buf[21] | (buf[22] << 8));
-    short gz = (short)(buf[23] | (buf[24] << 8));
-}
-```text
-
-Calibration: keep the controller still for a few seconds; gyro zero can drift
-with temperature. Most tools implement a bias/zero offset.
-
----
-
-## 13. Modes and profile switching
-
-Relevant commands:
-
-| Method | Opcode | Payload | Meaning |
-| --- | --- | --- | --- |
-| `c0(profile)` | `0x1D` | `[1..8]` | select profile |
-| `f0(mode)` | `0x1D` | `[5 DF AB 00 0A mode]` | poll/mode tick (0/4/6/7 used) |
-| `f(str, i)` | `0x1D` | `[3 DF AB value]` | set model/serial-related value |
-| `j(mode)` | `0x97` | `[2, 4, mode]` | mode change |
-| `O()` | `0x1C` | `[2 DF AC]` | end of host block / host mode |
-| `e0(x)` | `0x1B` | `[3 DF AB x]` | host/test mode variant |
-
-The app uses `c0`/`f0` for profile selection and periodic polling, and `j` for
-mode changes. A mode switch may disconnect or re-enumerate the HID profile;
-reconnect and re-read device info afterwards.
-
-`new_2_ver` (device info flags) controls which code paths the app uses for
-configuration; treat it as a firmware-generation flag and test both branches.
-
----
-
-## 14. OTA / firmware update
-
-### 14.1 Update API
-
-The app queries:
-
-```text
-GET http://gpcloud.smart-one.cn/gamepad/public/index.php?s=api/version
-    &vid=<4 hex>&pid=<4 hex>&version=<current firmware>&ip=<public ip>
-    &mac=<device mac>&time=<unix seconds>&phone=<build brand>
-```text
-
-Response (JSON):
-
-```json
-{
-  "code": 200,
-  "data": {
-    "version": "1.05",
-    "vid": "1006",
-    "pid": "2013",
-    "mdf": "c0ae2dcf09ab6fc4cffb320b790a10fd",
-    "product_name": "ZXD2320",
-    "download_url": "https://.../file.fot",
-    "file_name": "....fot",
-    "file_display_name": "Fw-...-<md5>.fot",
-    "is_debug": 0,
-    "logo_url": "",
-    "photo_url": ""
-  },
-  "msg": ""
-}
-```text
-
-- `mdf` is the **MD5** of the downloaded file. The app checks it before
-  flashing.
-- The API is HTTP (not HTTPS) and the download URL comes from the response.
-- A wrong/unknown vid/pid returns `404`; a device already newer than the
-  server image returns `200` with no download URL.
-- Observed official image for a G6 V2: version `1.05`, 373,760 bytes, MD5
-  `c0ae2dcf09ab6fc4cffb320b790a10fd`. An installed `1.13` device was newer, so
-  the server offered no update.
-
-### 14.2 Container format
-
-The `.fot` file is a tagged container:
-
-- `FOT\0` magic at offset 0.
-- `u32` size at 4 (file size - 8).
-- `u32 0x44` at 0x0C.
-- `INFO` magic `C9 CE C6 CF` at 0x54 (the bytes read as "INFO" when the high
-  bit is stripped).
-- Length `0x30` at 0x58, then `EPIC`, version, and hash-like fields.
-- `DEV\0` (`C4 C5 D6 00`), `KEY\0` (`CB C5 D9 00`), `DATA`
-  (`C4 C1 D4 C1`), `DOWN` (`C4 CF D7 CE`) tags.
-- The high bit of each tag byte is set; mask with `0x7F` to read the ASCII tag.
-
-The public host OTA check:
-
-- File must be at least 128 bytes.
-- Bytes 112–127 must match a 16-byte value read from the device via code 147.
-- The whole-file MD5 is computed and sent to the device.
-
-The official image contains a 128-byte high-entropy blob in the trailer
-(around offset `0x5A400`), referenced by the `DATA` block. It is consistent
-with a signature or an encrypted section. Public application behavior does not
-verify a cryptographic signature; the bootloader may. Treat modified images as
-unsafe until the bootloader is understood.
-
-### 14.3 OTA wire protocol
-
-Observed from public OTA traffic:
-
-- OTA service `0000ff12-...`; notify `ff14`, write `ff15`.
-- Control packets start with `0x91`; data packets with `0x20`; block packets
-  with `0xA0`.
-- The start command includes a subtype, block size, and the first 4 bytes of
-  the image MD5.
-- The device replies with `startAddress`, `blockSize`, `packetSize`,
-  `allowedUpdate`, TWS flags, etc.
-- `0x80` handshakes may be rejected over a normal HID handle; OTA over the
-  vendor GATT service is a separate path.
-
-Do **not** attempt a firmware write until you have:
-
-1. A full backup of the current configuration.
-2. A verified recovery path.
-3. Confirmed the bootloader's verification behavior.
-4. Accepted the brick/warranty risk.
-
----
-
-## 15. Go implementation notes (`golinker`)
-
-Recommended package split:
-
-```text
-golinker/
-  keylinker/       public device API and types
-  protocol/        frames, encryption, checksum, key tables
-  transport/       BLE abstraction + implementation
-```text
-
-Keep app concerns (per-game profiles, persistence, UI) in the consuming app
-(`openkeylinker/internal/...`), not here.
-
-Suggested types:
-
-```go
-type DeviceInfo struct {
-    VID, PID string
-    Version  string
-    Model    int
-    Sensor   bool
-    New2Ver  int
-}
-
-type KeyCode uint8
-
-type ButtonMapping struct {
-    ButtonOne, ButtonTwo KeyCode
-    X, Y                 int
-    // flags, timing, macro, ...
-}
-
-type MacroStep struct {
-    Wait, Duration int
-    X, Y           int
-    // flags
-}
-
-type SensorFrame struct {
-    Accel [3]int16
-    Gyro  [3]int16
-}
-```text
-
-Suggested interfaces:
-
-```go
-type Transport interface {
-    Write(ctx context.Context, frame []byte) error
-    Notifications() <-chan []byte
-    Close() error
-}
-
-type Device interface {
-    Info(ctx context.Context) (DeviceInfo, error)
-    ReadCode(ctx context.Context, code int) ([]byte, error)
-    WriteCode(ctx context.Context, code int, data []byte) error
-    StartSensor(ctx context.Context) (<-chan SensorFrame, error)
-    Close() error
-}
-```text
-
-Implementation rules:
-
-- Validate checksum and lengths before parsing.
-- Keep a `seq -> request` map with timeouts.
-- Serialize writes; the device is not a high-throughput pipe.
-- Do not send unknown host-config codes blindly; read first, change one field,
-  write back, and verify.
-- Back off and re-handshake after disconnects.
-- Keep protocol tables in `protocol/`, not in the UI.
-- Add golden-frame tests from hardware captures.
-- Version persisted profiles separately from protocol structs.
-
----
-
-## 16. Probing recipes
-
-### 16.1 Go library (fastest)
-
-`golinker` is transport-agnostic: provide a `Transport` that writes encrypted
-frames and delivers notifications, then call `Open`:
-
-```go
-dev, err := golinker.Open(ctx, transport)
-if err != nil {
-    return err
-}
-defer dev.Close()
-
-info, _ := dev.Info(ctx)
-caps, _ := dev.Capabilities(ctx)
+   1B       1B    1B    1B       N           1B
 ```
 
-Frame construction, sequencing and encryption/decryption all happen inside the
-library; the transport only moves bytes.
+- `len` is the total frame length: payload length + 5.
+- `seq` correlates a response with its request.
+- `rand` is a per-frame value. Fixed values are accepted by devices and are
+  useful in tests.
+- `checksum` is a folding checksum over the bytes before it.
 
-### 16.2 HID (Switch mode)
+Frames are obfuscated before transmission with a reversible XOR transform that
+uses fixed tables. There is no external key or per-session secret. The inverse
+transform restores the plaintext notification bytes. The implementation lives
+in `internal/protocol/codec.go` and is covered by round-trip tests.
 
-- `HidSharp` or WebHID with VID `0x057E`, PID `0x2009`.
-- Read report `0x30`; parse accel/gyro at 13–24.
-- Keep Steam running with a gyro-using Desktop Layout if you need the IMU
-  enabled; the controller otherwise sends `0x3F` (no IMU).
+### 2.1 Simple frames
 
-### 16.3 Capture and diff
+Most requests use a simple frame. The sequence number alternates the high bit:
 
-To map unknown host fields (lights, motors, macros):
+```text
+seq = counter % 128, with bit 7 set on every second frame
+```
 
-1. Read and save the current configuration.
-2. Change exactly one field in a public vendor app.
-3. Capture the encrypted BLE writes/notifications.
-4. Decrypt with the Go codec (`internal/protocol`) and diff the bytes.
-5. Write the candidate frame back and observe the device.
-6. Document the field and add a regression test.
+### 2.2 Packed frames
 
----
+Some firmware operations use a packed length byte:
 
-## 17. Known unknowns / TODO
+```text
+len = (lengthTag << 5) | (payloadLength + 5)
+seq = (counter % 2) << 7 | (sequenceTag << 3) | (counter % 8)
+```
 
-- Exact code ID → field mapping for host settings (rockers, triggers, motors,
-  turbo, lighting, EQ, NFC, other).
-- Lighting payload layout and effect flags (`data4`, `data5`).
-- Motor payload layout and the meaning of `LQ`/`RQ`/`offtime`.
-- The full layout of code 147 and the firmware hash record.
-- The event format of `0x1F` button/axis reports.
-- Host macro block encoding (`0x27` blocks) and the exact step grid.
-- Bootloader signature/verification of the `.fot` trailer blob.
-- Profile slots (`c0(1..8)`) and per-profile differences.
-- 2.4G vs Bluetooth differences beyond the BLE channel being unavailable.
-- Whether the vendor BLE channel can be kept alive in Xbox mode for anything
-  beyond configuration/button reports (raw IMU was not observed).
+The length tag is three bits. Packed frames do not force bit 7 in `len`.
+Configuration writes that need a per-chunk tag use this form.
 
----
+### 2.3 Responses
 
-## 18. Source scope
+Responses arrive on the notification characteristic. The library matches them
+by sequence number. A response timeout of a few seconds is sufficient; callers
+should keep writes serialized and tolerate unrelated notifications.
 
-This reference was assembled from:
+## 3. Session
 
-- publicly available protocol information,
-- public vendor documentation and published product material,
-- independent observation of GATT, HID and XInput behavior on devices owned by
-  the authors,
-- controlled read/write captures of public device behavior,
-- the independent Go implementation in this repository.
+A normal session:
 
-No proprietary source code, private binaries or confidential material is
-included. The implementation files relevant to this document are:
+1. The application connects and subscribes to notifications.
+2. `0x16 [03 DF A9 01]` performs the handshake.
+3. `0x91` reads the device information record.
+4. `0xB0 [00 01]` reads the capability block.
+5. Typed configuration reads and writes follow.
+6. For the live sensor stream, start it with `0x1B [02 DF AB]` and poll with
+   `0x1D [05 DF AB 00 0A 00]` while the stream is needed.
+7. Stop polling and release notifications before disconnecting.
 
-| File | Contents |
-| --- | --- |
-| `internal/protocol/codec.go` | frame codec and cipher |
-| `types.go` | typed protocol types and `KeyCode` constants |
-| `device.go` | session, write queue and request/response helpers |
-| `macros.go` | host macro parsing and encoding |
+The application should re-handshake after a reconnect and re-read the
+configuration it depends on.
 
----
+## 4. Device information
 
-## 19. Probing checklist
+`0x91` returns identity data used by the typed `DeviceInfo` model:
 
-- Back up configuration before writing.
-- Change one field at a time.
-- Do not flash unverified images.
-- Do not leave motors at maximum for long periods.
-- Do not send large unknown frames; a malformed `len` can reset the session.
-- Keep other GATT clients disconnected while probing; only one client should
-  own the device.
+- vendor and product identifiers,
+- firmware version,
+- model flags,
+- sensor capability and firmware-generation flags.
+
+The exact byte order is handled by `golinker.ParseDeviceInfo`. Unknown bytes
+are preserved in the raw record for diagnostics.
+
+## 5. Configuration operations
+
+The library exposes typed operations. The main wire codes are:
+
+| Area | Read | Write | Notes |
+| --- | --- | --- | --- |
+| Device info | `0x91` | — | identity and flags |
+| Capabilities | `0xB0 [00 01]` | — | feature block |
+| Physical keys | `0xB0 [chunk, 03]` | — | ordered key list |
+| Button mappings | `0xB6` | `0x36` | output mapping per physical key |
+| Stick settings | `0xB1` | `0x31` | center, range, curve and invert |
+| Trigger settings | `0xB2` | `0x32` | center, range, curve and invert |
+| Motors | `0xB3` | `0x33` | intensity levels and inactivity shutdown |
+| Turbo | `0xB0 [chunk, 04]`, `0xB4` | `0x34` | keys and behavior |
+| Lighting | `0xB7` | `0x37` | RGB, brightness, speed and breathing |
+| Macro layout | `0xB0 [chunk, 05]` | — | physical key order for macros |
+| Macros | `0xB5` | `0x35` | steps, timing and slot metadata |
+| Live sensor | `0x1B`/`0x1D` | — | `0x1F` notifications |
+
+All typed encoders and decoders live next to their feature file, for example
+`button_mapping.go`, `analog_settings.go`, `lighting.go` and `macros.go`.
+
+### 5.1 Chunked records
+
+Reads that return more than one notification use a chunk index:
+
+- The first response starts with the total byte count.
+- Following requests include the chunk index in the payload.
+- The client continues until it has the advertised number of bytes.
+- Writes split the encoded record into fixed-size chunks and advance the chunk
+  tag for each write.
+
+The library bounds both the number of chunks and the accepted byte counts.
+
+### 5.2 Key lists
+
+Key lists use a compact run-length encoding:
+
+- A byte with bit 7 clear is a literal key code.
+- A byte with bit 7 set encodes a run: the low seven bits hold the repeat count
+  minus one, and the next key is the previous key plus one.
+
+Writes send the same representation, with zero meaning "keep the physical key".
+
+## 6. How golinker adapts the protocol
+
+- `Transport` is the only connection boundary. The application writes the
+  encrypted frame and delivers notification bytes.
+- `Device` owns the protocol session: handshake, sequence numbers, request
+  correlation, typed reads/writes and timeouts.
+- `Session` builds simple and packed frames, applies sequence/tag rules and
+  computes checksums.
+- Typed structs model the configuration. Fields that are not decoded are kept
+  as raw bytes so a read-modify-write cycle does not discard them.
+- `AxisProcessor` applies deadzone, scale, invert, swap, smoothing and curves on
+  the host. It does not modify controller state.
+- `IsCompatibleService` and `IsCompatible` identify compatible controllers from
+  advertised service UUIDs without connecting.
+- `RawRequest` is an escape hatch for diagnostics; callers own the opcode and
+  payload.
+
+## 7. Limitations
+
+- Stick/trigger curve points are preserved but the full mapping to UI graph
+  points is not decoded.
+- Persistent gyro sensitivity and radius for the sensor mapping are not decoded.
+- Firmware metadata is read separately from the protocol. OTA flashing is not
+  implemented by this library.
+- Lighting effects beyond RGB, brightness, speed and breathing are
+  firmware-dependent.
+- Macro playback depends on the physical control being bound to the macro slot.
+
+## 8. Tests
+
+Unit tests use an in-memory transport and require no hardware:
+
+```bash
+go test ./...
+```
+
+Hardware validation is described in [README.md](README.md). It is opt-in, loads
+`.env` from the module root and never runs unless `GOLINKER_HARDWARE=true`.
