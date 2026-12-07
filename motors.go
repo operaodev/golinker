@@ -7,8 +7,8 @@ import (
 )
 
 const (
-	codeMotorRead = 179  // 0xB3 u()
-	opMotorWrite  = 0x33 // n0()
+	codeMotorRead = 179  // motor read
+	opMotorWrite  = 0x33 // motor write
 )
 
 // ReadMotorConfig reads the four motor levels and the off-time field

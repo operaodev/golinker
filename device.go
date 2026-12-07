@@ -1,9 +1,9 @@
-// Package golinker implements the KeyLinker configuration protocol.
+// Package golinker implements a controller configuration protocol.
 //
 // The package never scans, connects or owns a BLE/HID device. The application
-// connects and subscribes to the vendor GATT notifications, then hands the raw
-// encrypted frames to a Transport. New starts the protocol session; Open also
-// performs the handshake and reads identity/capabilities.
+// connects and subscribes to the controller's GATT notifications, then hands
+// the raw encrypted frames to a Transport. New starts the protocol session;
+// Open also performs the handshake and reads identity/capabilities.
 package golinker
 
 import (
@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	// ServiceUUID is the primary KeyLinker configuration service.
+	// ServiceUUID is the primary configuration service.
 	ServiceUUID = "d7f010e0-660d-46e9-96c3-19c4148bdab5"
 	// WriteCharUUID receives encrypted commands.
 	WriteCharUUID = "d7f010e1-660d-46e9-96c3-19c4148bdab5"
@@ -38,9 +38,9 @@ var (
 )
 
 // Transport is one already-connected, notification-subscribed frame channel.
-// Write receives encrypted bytes exactly as they must be written to the vendor
-// characteristic. Notifications must yield the encrypted characteristic value
-// without any framing modifications.
+// Write receives encrypted bytes exactly as they must be written to the
+// configuration characteristic. Notifications must yield the encrypted
+// characteristic value without any framing modifications.
 type Transport interface {
 	Write(ctx context.Context, frame []byte) error
 	Notifications() <-chan []byte
@@ -73,7 +73,7 @@ type waiter struct {
 	ch     chan protocol.Frame
 }
 
-// Device is a live KeyLinker protocol session over an application-owned
+// Device is a live protocol session over an application-owned
 // transport.
 type Device struct {
 	transport Transport
@@ -117,7 +117,7 @@ func New(t Transport, opts ...Option) (*Device, error) {
 	return d, nil
 }
 
-// Open creates a session and performs the KeyLinker handshake.
+// Open creates a session and performs the protocol handshake.
 func Open(ctx context.Context, t Transport, opts ...Option) (*Device, error) {
 	d, err := New(t, opts...)
 	if err != nil {
@@ -136,7 +136,7 @@ func (d *Device) logf(format string, args ...any) {
 	}
 }
 
-// Handshake sends the verified 0x16(03 DF A9 01) initialization frame.
+// Handshake sends the 0x16(03 DF A9 01) initialization frame.
 func (d *Device) Handshake(ctx context.Context) error {
 	_, err := d.requestSimple(ctx, opHandshake, []byte{0x03, 0xdf, 0xa9, 0x01}, false)
 	return err
@@ -262,7 +262,7 @@ func (d *Device) requestSimple(ctx context.Context, opcode byte, payload []byte,
 	return d.exchange(ctx, plain, opcode, plain[2])
 }
 
-// requestPacked writes a packed frame using the app's cycling length tag.
+// requestPacked writes a packed frame using the next cycling length tag.
 func (d *Device) requestPacked(ctx context.Context, opcode byte, payload []byte, seqTag uint8, wait bool) (protocol.Frame, error) {
 	plain := d.session.BuildPackedAuto(opcode, payload, seqTag)
 	if !wait {
@@ -272,17 +272,9 @@ func (d *Device) requestPacked(ctx context.Context, opcode byte, payload []byte,
 }
 
 // requestPackedTag writes a packed frame with an explicit length tag. Macro
-// writes use the macro slot as this tag (util/e.java m0()).
+// writes use the macro slot as this tag.
 func (d *Device) requestPackedTag(ctx context.Context, opcode byte, payload []byte, lengthTag, seqTag uint8, wait bool) (protocol.Frame, error) {
 	plain := d.session.BuildPacked(opcode, payload, lengthTag, seqTag)
-	if !wait {
-		return protocol.Frame{}, d.writePlain(ctx, plain)
-	}
-	return d.exchange(ctx, plain, opcode, plain[2])
-}
-
-func (d *Device) requestBlock(ctx context.Context, opcode byte, payload []byte, block int, wait bool) (protocol.Frame, error) {
-	plain := d.session.BuildBlock(opcode, payload, block)
 	if !wait {
 		return protocol.Frame{}, d.writePlain(ctx, plain)
 	}

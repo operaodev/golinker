@@ -6,10 +6,10 @@ import (
 )
 
 const (
-	codeStickSettingsRead    = 0xb1 // 0xB1 v()
-	codeTriggerSettingsRead  = 0xb2 // 0xB2 z()
-	opStickSettingsWrite     = 0x31 // o0()
-	opTriggerSettingsWrite   = 0x32 // q0()
+	codeStickSettingsRead    = 0xb1 // stick settings read
+	codeTriggerSettingsRead  = 0xb2 // trigger settings read
+	opStickSettingsWrite     = 0x31 // stick settings write
+	opTriggerSettingsWrite   = 0x32 // trigger settings write
 	analogSettingsPayloadLen = 15
 	analogSettingsMarker     = 14
 )

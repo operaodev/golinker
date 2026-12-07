@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"math"
 	"time"
 )
 
@@ -131,7 +130,7 @@ func ParseCapabilities(payload []byte) (*Capabilities, error) {
 	return c, nil
 }
 
-// KeyCode is a KeyLinker output button/key identifier.
+// KeyCode is a controller output button/key identifier.
 type KeyCode uint16
 
 const (
@@ -195,8 +194,8 @@ func lightFromWire(zone int, data []byte) Light {
 }
 
 // SetSpeed encodes a 0..2047 speed without changing the breathing bit.
-// The app writes the low eight bits in Data4 and the three high bits into
-// Data5 bits 4..6. Data5 bit 7 is the breathing/fade flag, not speed.
+// The wire format stores the low eight bits in Data4 and the three high bits
+// in Data5 bits 4..6. Data5 bit 7 is the breathing/fade flag, not speed.
 func (l *Light) SetSpeed(speed int) {
 	if speed < 0 {
 		speed = 0
@@ -302,8 +301,7 @@ type MacroStep struct {
 //
 // The wire format addresses buttons by their position in the controller's
 // macro key layout, not by an absolute key code. MacroLayout supplies that
-// order. The layout is controller-specific and is supplied by the application
-// or by a diagnostic run of the hardware test.
+// order. The layout is controller-specific and is supplied by the application.
 type Macro struct {
 	Slot int `json:"slot"`
 	// Loop is the repeat interval. Zero runs the macro once; a non-zero value
@@ -335,25 +333,8 @@ func MacroSlotName(slot int) string {
 }
 
 // MotorActivation is an optional capability for transports that can send a
-// host-side rumble output report (for example Switch Pro Controller HID).
-// It is deliberately separate from the KeyLinker configuration protocol.
+// host-side rumble output report. It is deliberately separate from the
+// configuration protocol.
 type MotorActivation interface {
 	Rumble(ctx context.Context, left, right float64, duration time.Duration) error
-}
-
-// clampPct clamps and rounds a 0..100 value.
-func clampPct(v int) int {
-	if v < 0 {
-		return 0
-	}
-	if v > 100 {
-		return 100
-	}
-	return v
-}
-
-// pctToByte converts a 0..100 percentage to the 0..255 wire scale.
-func pctToByte(v int) int {
-	v = clampPct(v)
-	return int(math.Round(float64(v) * 255.0 / 100.0))
 }

@@ -1,4 +1,4 @@
-// Package protocol implements the KeyLinker wire format.
+// Package protocol implements the controller wire format.
 //
 // It contains no transport code. Callers hand it plaintext or encrypted
 // frames; everything here is deterministic and unit-testable.
@@ -20,7 +20,7 @@ type Frame struct {
 	SumOK   bool
 }
 
-var sbox = [256]byte{
+var checksumTable = [256]byte{
 	0, 121, 242, 139, 51, 74, 193, 184, 102, 31, 148, 237, 85, 44, 167, 222,
 	204, 181, 62, 71, 255, 134, 13, 116, 170, 211, 88, 33, 153, 224, 107, 18,
 	79, 54, 189, 196, 124, 5, 142, 247, 41, 80, 219, 162, 26, 99, 232, 145,
@@ -39,18 +39,18 @@ var sbox = [256]byte{
 	246, 143, 4, 125, 197, 188, 55, 78, 144, 233, 98, 27, 163, 218, 81, 40,
 }
 
-var k4 = [15]byte{51, 99, 157, 121, 242, 219, 162, 26, 170, 33, 139, 232, 116, 211, 88}
+var frameMaskA = [15]byte{51, 99, 157, 121, 242, 219, 162, 26, 170, 33, 139, 232, 116, 211, 88}
 
-var k5 = [40]byte{
+var frameMaskB = [40]byte{
 	161, 82, 213, 163, 245, 137, 246, 143, 240, 157, 72, 147, 234, 52, 49, 186, 195, 77, 198, 235,
 	73, 96, 216, 163, 218, 42, 83, 141, 244, 97, 24, 191, 174, 215, 111, 81, 228, 160, 217, 146,
 }
 
-// Checksum implements the folding S-box checksum from util/e.java k().
+// Checksum returns the frame checksum for body.
 func Checksum(body []byte) byte {
 	var v byte
 	for _, b := range body {
-		v = sbox[v^b]
+		v = checksumTable[v^b]
 	}
 	return v
 }
@@ -77,13 +77,13 @@ func Encrypt(input []byte) []byte {
 	out[2] = (b2 - 173) ^ b3
 	out[3] = (b3 + 191) ^ 219
 	for i := 4; i+1 < n; i++ {
-		out[i] = input[i] ^ (s - tableAt(k4[:], i-4))
+		out[i] = input[i] ^ (s - tableAt(frameMaskA[:], i-4))
 	}
 	out[n-1] = input[n-1]
 
 	off := int(out[3]&2) * 10
-	for i := 0; i < n; i++ {
-		out[i] ^= tableAt(k5[:], off+i)
+	for i := range n {
+		out[i] ^= tableAt(frameMaskB[:], off+i)
 	}
 	return out
 }
@@ -97,11 +97,11 @@ func Decrypt(input []byte) []byte {
 	out := make([]byte, n)
 
 	off := 0
-	if (input[3]^k5[3])&2 != 0 {
+	if (input[3]^frameMaskB[3])&2 != 0 {
 		off = 20
 	}
-	for i := 0; i < n; i++ {
-		out[i] = input[i] ^ tableAt(k5[:], off+i)
+	for i := range n {
+		out[i] = input[i] ^ tableAt(frameMaskB[:], off+i)
 	}
 
 	b3 := (out[3] ^ 219) - 191
@@ -112,7 +112,7 @@ func Decrypt(input []byte) []byte {
 	out[1] ^= s + 155
 	out[0] ^= s - 154
 	for i := 4; i+1 < n; i++ {
-		out[i] ^= s - tableAt(k4[:], i-4)
+		out[i] ^= s - tableAt(frameMaskA[:], i-4)
 	}
 	return out
 }
@@ -140,10 +140,9 @@ func Decode(wire []byte) (Frame, error) {
 	return ParseFrame(Decrypt(wire))
 }
 
-// Session builds frames exactly like the Android app's util/e.java.
+// Session builds protocol frames and tracks sequence and random bytes.
 type Session struct {
 	seq     uint8
-	seqTag  uint8
 	packTag uint8
 	Rand    func() byte
 }
@@ -161,7 +160,7 @@ func randomByte() byte {
 	return b[0]
 }
 
-// NextSeq mirrors util/e.java K().
+// NextSeq returns the next sequence number, alternating the high bit.
 func (s *Session) NextSeq() byte {
 	s.seq++
 	if s.seq%2 == 0 {
@@ -170,13 +169,13 @@ func (s *Session) NextSeq() byte {
 	return s.seq % 128
 }
 
-// nextTaggedSeq mirrors util/e.java I().
+// nextTaggedSeq encodes a sequence number with a four-bit tag.
 func (s *Session) nextTaggedSeq(tag uint8) byte {
 	s.seq++
 	return ((s.seq % 2) << 7) | ((tag & 0x0f) << 3) | (s.seq % 8)
 }
 
-// nextPackTag mirrors util/e.java p().
+// nextPackTag cycles the packed-frame length tag from 7 down to 0.
 func (s *Session) nextPackTag() uint8 {
 	if s.packTag == 0 {
 		s.packTag = 8
@@ -204,19 +203,10 @@ func (s *Session) BuildSimple(opcode byte, payload []byte) []byte {
 	return finish(body)
 }
 
-// BuildBlock creates a frame using H()/I() block addressing.
-func (s *Session) BuildBlock(opcode byte, payload []byte, block int) []byte {
-	length := byte(0x80 | ((block & 3) << 5) | ((len(payload) + 5) & 0x1f))
-	body := make([]byte, 0, 4+len(payload)+1)
-	body = append(body, opcode, length, s.nextTaggedSeq(uint8((block>>2)&0x0f)), s.randByte())
-	body = append(body, payload...)
-	return finish(body)
-}
-
-// BuildPacked creates a frame using p()/r() packed length and tagged sequence.
+// BuildPacked creates a frame with a packed length and a tagged sequence.
 func (s *Session) BuildPacked(opcode byte, payload []byte, lengthTag, seqTag uint8) []byte {
-	// util/e.java p()/r() encode three tag bits followed by the five-bit
-	// length. Unlike block frames, packed frames do not force bit 7.
+	// The length byte stores three tag bits in the high bits and the five-bit
+	// payload length in the low bits. Packed frames do not force bit 7.
 	length := ((lengthTag & 7) << 5) | byte((len(payload)+5)&0x1f)
 	body := make([]byte, 0, 4+len(payload)+1)
 	body = append(body, opcode, length, s.nextTaggedSeq(seqTag), s.randByte())
@@ -224,23 +214,8 @@ func (s *Session) BuildPacked(opcode byte, payload []byte, lengthTag, seqTag uin
 	return finish(body)
 }
 
-// BuildPackedAuto creates a frame using the app's cycling length tag and an
-// explicit sequence tag. This is what l0()/n0() do.
+// BuildPackedAuto creates a packed frame with the next cycling length tag and
+// an explicit sequence tag.
 func (s *Session) BuildPackedAuto(opcode byte, payload []byte, seqTag uint8) []byte {
 	return s.BuildPacked(opcode, payload, s.nextPackTag(), seqTag)
-}
-
-// EncodeSimple encrypts a simple frame.
-func (s *Session) EncodeSimple(opcode byte, payload []byte) []byte {
-	return Encrypt(s.BuildSimple(opcode, payload))
-}
-
-// EncodeBlock encrypts a block-addressed frame.
-func (s *Session) EncodeBlock(opcode byte, payload []byte, block int) []byte {
-	return Encrypt(s.BuildBlock(opcode, payload, block))
-}
-
-// EncodePackedAuto encrypts a frame with the app's packed length tag.
-func (s *Session) EncodePackedAuto(opcode byte, payload []byte, seqTag uint8) []byte {
-	return Encrypt(s.BuildPackedAuto(opcode, payload, seqTag))
 }
