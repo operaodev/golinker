@@ -162,14 +162,15 @@ func applyCurve(v float64, exponent float64, points []CurvePoint) float64 {
 		if v <= points[0].Input {
 			return sign * points[0].Output
 		}
-		for i := 1; i < len(points); i++ {
-			if v <= points[i].Input {
-				span := points[i].Input - points[i-1].Input
+		for i := range len(points) - 1 {
+			next := points[i+1]
+			if v <= next.Input {
+				span := next.Input - points[i].Input
 				if span <= 0 {
-					return sign * points[i].Output
+					return sign * next.Output
 				}
-				t := (v - points[i-1].Input) / span
-				return sign * (points[i-1].Output + t*(points[i].Output-points[i-1].Output))
+				t := (v - points[i].Input) / span
+				return sign * (points[i].Output + t*(next.Output-points[i].Output))
 			}
 		}
 		return sign * points[len(points)-1].Output

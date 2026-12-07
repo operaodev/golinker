@@ -39,7 +39,7 @@ func ParseSensorPayload(payload []byte) (SensorFrame, error) {
 	var f SensorFrame
 	f.Time = time.Now()
 	f.Raw = append([]byte(nil), payload...)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		f.Accel[i] = int16(binary.LittleEndian.Uint16(payload[3+i*2 : 5+i*2]))
 		f.Gyro[i] = int16(binary.LittleEndian.Uint16(payload[9+i*2 : 11+i*2]))
 	}
@@ -70,17 +70,18 @@ func (d *Device) Sensor() <-chan SensorFrame { return d.sensorCh }
 // InputEvents returns non-IMU live test events when the firmware emits them.
 func (d *Device) InputEvents() <-chan InputEvent { return d.inputCh }
 
-// EnterSensorCalibration sends the same 0x1D [03 DF AB 10] command used by the
-// KeyLinker "Sensor Calibration" button. This enters the controller's guided
-// calibration mode; the physical confirmation on the gamepad still has to be
-// performed by the user. It does not modify configuration by itself.
+// EnterSensorCalibration sends the 0x1D [03 DF AB 10] command that enters the
+// controller's guided calibration mode. The physical confirmation on the
+// gamepad still has to be performed by the user. It does not modify
+// configuration by itself.
 func (d *Device) EnterSensorCalibration(ctx context.Context) error {
 	return d.Send(ctx, opPoll, []byte{0x03, 0xdf, 0xab, 0x10})
 }
 
 // StartSensor starts the BLE test stream and polls it every 750 ms. The stream
 // stops when ctx ends or the Device closes. If this firmware does not emit
-// 0x5C on the BLE channel, inspect visible HID services for report 0x30.
+// 0x5C on the BLE channel, the controller may expose the samples over HID
+// report 0x30 instead.
 func (d *Device) StartSensor(ctx context.Context) error {
 	if err := d.Send(ctx, opTestStream, []byte{0x02, 0xdf, 0xab}); err != nil {
 		return err
@@ -125,28 +126,28 @@ func CalibrateGyro(samples []SensorFrame, accelScale float64) (GyroCalibration, 
 	var g [3]float64
 	var a [3]float64
 	for _, s := range samples {
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			g[i] += float64(s.Gyro[i])
 			a[i] += float64(s.Accel[i])
 		}
 	}
 	n := float64(len(samples))
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		g[i] /= n
 		a[i] /= n
 	}
 	var variance [3]float64
 	for _, s := range samples {
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			d := float64(s.Gyro[i]) - g[i]
 			variance[i] += d * d
 		}
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		variance[i] /= n
 	}
 	c := GyroCalibration{Bias: g, AccelMean: a, Samples: len(samples), AccelG: math.Sqrt(a[0]*a[0]+a[1]*a[1]+a[2]*a[2]) / accelScale}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		c.StdDev[i] = math.Sqrt(variance[i])
 	}
 	return c, nil
@@ -155,7 +156,7 @@ func CalibrateGyro(samples []SensorFrame, accelScale float64) (GyroCalibration, 
 // Apply removes the calibrated bias from one frame.
 func (c GyroCalibration) Apply(s SensorFrame) SensorFrame {
 	out := s
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		v := float64(s.Gyro[i]) - c.Bias[i]
 		if v < math.MinInt16 {
 			v = math.MinInt16

@@ -12,12 +12,12 @@ import (
 	"time"
 )
 
-// firmwareVersionURL is the product firmware endpoint the KeyLinker app uses.
-// It is a variable so tests can replace it.
+// firmwareVersionURL is the product firmware endpoint. It is a variable so
+// tests can replace it.
 var firmwareVersionURL = "https://gpcloud.smart-one.cn/gamepad/public/index.php"
 
-// FirmwareRelease is the product firmware record returned by KeyLinker's
-// update service.
+// FirmwareRelease is the product firmware record returned by the update
+// service.
 type FirmwareRelease struct {
 	Version         string `json:"version"`
 	VID             string `json:"vid"`
@@ -116,7 +116,7 @@ func compareVersions(a, b string) int {
 	left := versionNumbers(a)
 	right := versionNumbers(b)
 	count := max(len(left), len(right))
-	for i := 0; i < count; i++ {
+	for i := range count {
 		var l, r int
 		if i < len(left) {
 			l = left[i]

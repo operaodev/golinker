@@ -100,7 +100,7 @@ func findHardwareDevice(name string, duration time.Duration) (string, error) {
 func openHardwareBLE(t *testing.T, address string) *testBLETransport {
 	t.Helper()
 	var last error
-	for attempt := 1; attempt <= 10; attempt++ {
+	for range 10 {
 		tr, err := tryOpenHardwareBLE(address)
 		if err == nil {
 			return tr
@@ -129,7 +129,7 @@ func tryOpenHardwareBLE(address string) (*testBLETransport, error) {
 	services, err := dev.DiscoverServices([]bluetooth.UUID{svcUUID})
 	if err != nil || len(services) == 0 {
 		_ = dev.Disconnect()
-		return nil, fmt.Errorf("KeyLinker service not found: %w", err)
+		return nil, fmt.Errorf("configuration service not found: %w", err)
 	}
 	writeUUID, _ := bluetooth.ParseUUID(WriteCharUUID)
 	notifyUUID, _ := bluetooth.ParseUUID(NotifyCharUUID)
@@ -160,7 +160,7 @@ func tryOpenHardwareBLE(address string) (*testBLETransport, error) {
 func openHardwareDevice(t *testing.T, address string, opts ...Option) (*Device, func()) {
 	t.Helper()
 	var last error
-	for attempt := 1; attempt <= 4; attempt++ {
+	for range 4 {
 		ble := openHardwareBLE(t, address)
 		dev, err := Open(context.Background(), ble, opts...)
 		if err == nil {
@@ -173,7 +173,7 @@ func openHardwareDevice(t *testing.T, address string, opts ...Option) (*Device, 
 		last = err
 		time.Sleep(700 * time.Millisecond)
 	}
-	t.Fatalf("open KeyLinker device: %v", last)
+	t.Fatalf("open controller: %v", last)
 	return nil, nil
 }
 
@@ -351,7 +351,7 @@ func TestHardware(t *testing.T) {
 	dev, err := Open(ctx, ble, opts...)
 	if err != nil {
 		_ = ble.Close()
-		t.Fatalf("open KeyLinker device: %v", err)
+		t.Fatalf("open controller: %v", err)
 	}
 	defer func() {
 		_ = dev.Close()
@@ -587,7 +587,7 @@ func TestHardwarePersistence(t *testing.T) {
 }
 
 func testServices(t *testing.T, hid *hidpro.Device, xpad *xinput.Device, info *DeviceInfo, caps *Capabilities) {
-	t.Log("config.gatt: KeyLinker d7f010e0")
+	t.Log("config.gatt: d7f010e0")
 	t.Logf("device.info: VID=%s PID=%s fw=%s sensor=%v", info.VID, info.PID, info.Version, info.Sensor)
 	t.Logf("feature.block: sensor=%v motors=%d lights=%d macros=%d", caps.Sensor, caps.MotorCount, caps.LightZones, caps.MacroSlots)
 	if hid != nil {
@@ -732,7 +732,7 @@ func parseHIDSensorReport(r hidpro.Report) (SensorFrame, bool) {
 	}
 	var s SensorFrame
 	s.Time = r.Time
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		s.Accel[i] = int16(uint16(r.Data[13+i*2]) | uint16(r.Data[14+i*2])<<8)
 		s.Gyro[i] = int16(uint16(r.Data[19+i*2]) | uint16(r.Data[20+i*2])<<8)
 	}
@@ -869,7 +869,7 @@ func testGyroMotion(t *testing.T, hid *hidpro.Device) {
 			if !ok {
 				continue
 			}
-			for i := 0; i < 3; i++ {
+			for i := range 3 {
 				v := mathAbs(float64(s.Gyro[i]))
 				if v > maxGyro[i] {
 					maxGyro[i] = v
@@ -977,13 +977,13 @@ func collectHIDStates(hid *hidpro.Device, duration time.Duration) []hidState {
 func readLightsRetry(t *testing.T, ctx context.Context, dev *Device) []Light {
 	t.Helper()
 	var last error
-	for attempt := 1; attempt <= 3; attempt++ {
+	for attempt := range 3 {
 		lights, err := dev.ReadLights(ctx)
 		if err == nil {
 			return lights
 		}
 		last = err
-		t.Logf("lighting read attempt %d failed: %v", attempt, err)
+		t.Logf("lighting read attempt %d failed: %v", attempt+1, err)
 		time.Sleep(700 * time.Millisecond)
 	}
 	t.Fatalf("read lighting: %v", last)

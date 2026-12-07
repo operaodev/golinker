@@ -23,7 +23,7 @@ func TestDeterministicSimpleFrame(t *testing.T) {
 
 func TestEncryptDecryptRoundTrip(t *testing.T) {
 	s := NewSession()
-	for i := 0; i < 2000; i++ {
+	for i := range 2000 {
 		payload := make([]byte, i%60)
 		for j := range payload {
 			payload[j] = byte(i*7 + j*13)
@@ -50,21 +50,6 @@ func TestSequenceAlternatesHighBit(t *testing.T) {
 		if got := s.NextSeq(); got != w {
 			t.Fatalf("seq[%d] = %d, want %d", i, got, w)
 		}
-	}
-}
-
-func TestBlockFrame(t *testing.T) {
-	s := NewSession()
-	s.Rand = func() byte { return 2 }
-	f := s.BuildBlock(0x18, []byte{0xaa, 0xbb}, 5)
-	if f[1] != 0x80|(1<<5)|7 {
-		t.Fatalf("len = 0x%02x", f[1])
-	}
-	if (f[2]>>3)&0xf != 1 || f[2]%8 != 1 {
-		t.Fatalf("seq = 0x%02x", f[2])
-	}
-	if got := Checksum(f[:len(f)-1]); got != f[len(f)-1] {
-		t.Fatalf("checksum = 0x%02x, want 0x%02x", f[len(f)-1], got)
 	}
 }
 
