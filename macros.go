@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"time"
 )
 
 const (
-	codeMacroRead      = 0xb5 // 0xB5 x(): payload [chunk, slot]
-	opMacroWrite       = 0x35 // m0(): packed, length tag=slot, seq tag=chunk
+	codeMacroRead      = 0xb5 // macro read; payload [chunk, slot]
+	opMacroWrite       = 0x35 // macro write; packed, length tag=slot, seq tag=chunk
 	macroChunkSize     = 15
 	macroWriteGap      = 150 * time.Millisecond
 	macroVerifyTimeout = 750 * time.Millisecond
@@ -32,7 +33,8 @@ func (d *Device) ReadMacroRaw(ctx context.Context, slot int) ([]byte, error) {
 	}
 	total := int(f.Payload[0])
 	data := append([]byte(nil), f.Payload...)
-	for chunk := 1; len(data) < total+1; chunk++ {
+	chunk := 1
+	for len(data) < total+1 {
 		if chunk > 16 {
 			return nil, fmt.Errorf("golinker: macro read exceeded chunk limit (%d/%d bytes)", len(data), total+1)
 		}
@@ -44,6 +46,7 @@ func (d *Device) ReadMacroRaw(ctx context.Context, slot int) ([]byte, error) {
 			break
 		}
 		data = append(data, part.Payload...)
+		chunk++
 	}
 	return data, nil
 }
@@ -171,12 +174,7 @@ func validateMacro(m Macro, layout MacroLayout) error {
 }
 
 func containsKey(layout MacroLayout, key KeyCode) bool {
-	for _, k := range layout {
-		if k == key {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(layout, key)
 }
 
 // macroButtonKeys returns the layout's button columns in wire order. The first
@@ -313,7 +311,7 @@ func (d *Device) writeMacroGap(ctx context.Context) error {
 }
 
 // WriteMacroRaw sends an already encoded payload. Chunks use sequence tag =
-// chunk index and length tag = slot, matching the app's m0() calls.
+// chunk index and length tag = slot.
 func (d *Device) WriteMacroRaw(ctx context.Context, slot int, payload []byte) error {
 	if slot < 0 || slot > 7 {
 		return fmt.Errorf("golinker: macro slot must be 0..7")
@@ -321,7 +319,8 @@ func (d *Device) WriteMacroRaw(ctx context.Context, slot int, payload []byte) er
 	if len(payload) == 0 {
 		return fmt.Errorf("golinker: empty macro payload")
 	}
-	for chunk := 0; len(payload) > 0; chunk++ {
+	chunk := 0
+	for len(payload) > 0 {
 		n := min(len(payload), macroChunkSize)
 		part := append([]byte(nil), payload[:n]...)
 		payload = payload[n:]
@@ -335,6 +334,7 @@ func (d *Device) WriteMacroRaw(ctx context.Context, slot int, payload []byte) er
 				return err
 			}
 		}
+		chunk++
 	}
 	// Let the controller commit the final chunk before the caller reads back.
 	return d.writeMacroGap(ctx)

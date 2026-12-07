@@ -8,7 +8,7 @@ import (
 const (
 	codeTurboKeys     = 0xb0 // 0xB0 [chunk,4]
 	codeTurboSettings = 0xb4 // 0xB4 [0]
-	opTurboWrite      = 0x34 // p0()
+	opTurboWrite      = 0x34 // turbo write
 	turboRawLen       = 14
 )
 
@@ -73,7 +73,8 @@ func (d *Device) readTurboKeys(ctx context.Context) (supported, autoCapable []Ke
 	}
 	total := int(f.Payload[0])
 	data := append([]byte(nil), f.Payload[1:]...)
-	for chunk := 1; len(data) < total; chunk++ {
+	chunk := 1
+	for len(data) < total {
 		if chunk > 16 {
 			return nil, nil, fmt.Errorf("golinker: turbo key read exceeded chunk limit")
 		}
@@ -85,6 +86,7 @@ func (d *Device) readTurboKeys(ctx context.Context) (supported, autoCapable []Ke
 			break
 		}
 		data = append(data, part.Payload...)
+		chunk++
 	}
 	if len(data) < 1 {
 		return nil, nil, fmt.Errorf("golinker: empty turbo key payload")
@@ -121,7 +123,7 @@ func (d *Device) ReadTurboSettings(ctx context.Context) (*TurboSettings, error) 
 	}
 	t := &TurboSettings{Supported: supported, Length: f.Payload[0], Speed: f.Payload[1]}
 	t.GlobalKeys[0], t.GlobalKeys[1] = KeyCode(f.Payload[2]), KeyCode(f.Payload[3])
-	for i := 0; i < len(supported) && i < 24; i++ {
+	for i, key := range supported[:min(len(supported), 24)] {
 		mode := TurboNone
 		if f.Payload[4+i/8]&(1<<uint(i%8)) != 0 {
 			mode = TurboManual
@@ -129,7 +131,7 @@ func (d *Device) ReadTurboSettings(ctx context.Context) (*TurboSettings, error) 
 		if f.Payload[7+i/8]&(1<<uint(i%8)) != 0 {
 			mode = TurboAutomatic
 		}
-		t.Keys = append(t.Keys, TurboKey{Key: supported[i], Mode: mode})
+		t.Keys = append(t.Keys, TurboKey{Key: key, Mode: mode})
 	}
 	copy(t.Raw[:], f.Payload[:turboRawLen])
 	return t, nil
@@ -172,7 +174,7 @@ func (t TurboSettings) Encode() ([]byte, error) {
 			setBit24(out[7:10], index)
 		}
 	}
-	// Bytes 10/11 are duplicated in 12/13 by the app.
+	// Bytes 10/11 are also written to 12/13.
 	out[12], out[13] = out[10], out[11]
 	return append([]byte(nil), out[:]...), nil
 }

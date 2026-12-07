@@ -6,15 +6,15 @@ import (
 )
 
 const (
-	codeLightingRead  = 183  // 0xB7 q()/m0()
-	opLightingWrite   = 0x37 // l0()
+	codeLightingRead  = 183  // lighting read
+	opLightingWrite   = 0x37 // lighting write
 	lightingChunkSize = 15
 )
 
 // ReadLights reads all lighting zones (code 183, 6 bytes per zone).
 //
-// The first response starts with the total byte count. The app then asks for
-// chunks 1..n; this method follows that same sequence.
+// The first response starts with the total byte count. Remaining chunks are
+// requested in order until the count is reached.
 func (d *Device) ReadLights(ctx context.Context) ([]Light, error) {
 	first, err := d.requestSimple(ctx, codeLightingRead, []byte{0}, true)
 	if err != nil {
@@ -28,7 +28,8 @@ func (d *Device) ReadLights(ctx context.Context) ([]Light, error) {
 	if total < 6 || total%6 != 0 || total > 24 {
 		return nil, fmt.Errorf("golinker: invalid lighting byte count %d", total)
 	}
-	for chunk := 1; len(data) < total; chunk++ {
+	chunk := 1
+	for len(data) < total {
 		if chunk > 8 {
 			return nil, fmt.Errorf("golinker: lighting read exceeded chunk limit (%d/%d bytes)", len(data), total)
 		}
@@ -40,13 +41,14 @@ func (d *Device) ReadLights(ctx context.Context) ([]Light, error) {
 			return nil, fmt.Errorf("golinker: empty lighting chunk %d", chunk)
 		}
 		data = append(data, f.Payload...)
+		chunk++
 	}
 	if len(data) < total {
 		return nil, fmt.Errorf("golinker: short lighting read: got %d of %d bytes", len(data), total)
 	}
 	data = data[:total]
 	lights := make([]Light, 0, total/6)
-	for i := 0; i < total/6; i++ {
+	for i := range total / 6 {
 		lights = append(lights, lightFromWire(i+1, data[i*6:(i+1)*6]))
 	}
 	return lights, nil
@@ -77,16 +79,15 @@ func (d *Device) WriteLights(ctx context.Context, lights []Light) error {
 	for _, l := range lights {
 		data = append(data, l.wire()...)
 	}
-	for chunk := 0; len(data) > 0; chunk++ {
-		n := len(data)
-		if n > lightingChunkSize {
-			n = lightingChunkSize
-		}
+	chunk := 0
+	for len(data) > 0 {
+		n := min(len(data), lightingChunkSize)
 		part := append([]byte(nil), data[:n]...)
 		data = data[n:]
 		if _, err := d.requestPacked(ctx, opLightingWrite, part, uint8(chunk), true); err != nil {
 			return fmt.Errorf("golinker: lighting chunk %d: %w", chunk, err)
 		}
+		chunk++
 	}
 	return nil
 }

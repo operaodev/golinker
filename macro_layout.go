@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	codeMacroLayout = 0xb0 // 0xB0 with [0,5], decoded by y1.c.a0()
+	codeMacroLayout = 0xb0 // macro layout read with [0, 5]
 	macroLayoutKind = 5
 )
 
@@ -26,7 +26,8 @@ func (d *Device) ReadMacroLayout(ctx context.Context) (MacroLayout, error) {
 	total := int(f.Payload[0])
 	received := len(f.Payload) - 1
 	data := append([]byte(nil), f.Payload[2:]...)
-	for chunk := 1; total > received; chunk++ {
+	chunk := 1
+	for total > received {
 		if chunk > 32 {
 			return nil, fmt.Errorf("golinker: macro-layout read exceeded chunk limit")
 		}
@@ -39,6 +40,7 @@ func (d *Device) ReadMacroLayout(ctx context.Context) (MacroLayout, error) {
 		}
 		received += len(part.Payload)
 		data = append(data, part.Payload[1:]...)
+		chunk++
 	}
 	layout := make(MacroLayout, 0, len(data))
 	for _, v := range data {
@@ -51,7 +53,7 @@ func (d *Device) ReadMacroLayout(ctx context.Context) (MacroLayout, error) {
 			return nil, fmt.Errorf("golinker: invalid macro-layout RLE byte 0x%02x", v)
 		}
 		last := layout[len(layout)-1]
-		for i := 0; i < n; i++ {
+		for range n {
 			last++
 			layout = append(layout, last)
 		}

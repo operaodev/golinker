@@ -6,9 +6,9 @@ import (
 )
 
 const (
-	codePhysicalKeysRead = 0xb0 // 0xB0 [chunk,3] A()/i0 path
-	codeMappingsRead     = 0xb6 // 0xB6 [chunk] y()/f0 path
-	opMappingsWrite      = 0x36 // k0()
+	codePhysicalKeysRead = 0xb0 // physical key order read; payload [chunk, 3]
+	codeMappingsRead     = 0xb6 // mapping read; first byte is the chunk index
+	opMappingsWrite      = 0x36 // mapping write
 	mappingChunkSize     = 15
 )
 
@@ -36,7 +36,7 @@ func decodeKeyRLE(data []byte) ([]KeyCode, error) {
 			return nil, fmt.Errorf("golinker: invalid key RLE byte 0x%02x", v)
 		}
 		last := keys[len(keys)-1]
-		for i := 0; i < n; i++ {
+		for range n {
 			last++
 			keys = append(keys, last)
 		}
@@ -55,7 +55,8 @@ func (d *Device) readPhysicalKeys(ctx context.Context) ([]KeyCode, error) {
 	}
 	total := int(f.Payload[0])
 	data := append([]byte(nil), f.Payload[2:]...)
-	for chunk := 1; 1+len(data) < total; chunk++ {
+	chunk := 1
+	for 1+len(data) < total {
 		if chunk > 32 {
 			return nil, fmt.Errorf("golinker: physical-key read exceeded chunk limit")
 		}
@@ -67,6 +68,7 @@ func (d *Device) readPhysicalKeys(ctx context.Context) ([]KeyCode, error) {
 			break
 		}
 		data = append(data, part.Payload...)
+		chunk++
 	}
 	return decodeKeyRLE(data)
 }
@@ -86,7 +88,8 @@ func (d *Device) readMappings(ctx context.Context, physical []KeyCode) ([]KeyCod
 		return append([]KeyCode(nil), physical...), nil
 	}
 	data := append([]byte(nil), f.Payload[1:]...)
-	for chunk := 1; len(data) < total; chunk++ {
+	chunk := 1
+	for len(data) < total {
 		if chunk > 32 {
 			return nil, fmt.Errorf("golinker: mapping read exceeded chunk limit")
 		}
@@ -98,6 +101,7 @@ func (d *Device) readMappings(ctx context.Context, physical []KeyCode) ([]KeyCod
 			break
 		}
 		data = append(data, part.Payload...)
+		chunk++
 	}
 	out := make([]KeyCode, len(physical))
 	for i := range out {
@@ -129,7 +133,7 @@ func (d *Device) ReadButtonMappings(ctx context.Context) (*ButtonMappings, error
 }
 
 // WriteButtonMappings applies output mappings in physical-key order. Entries
-// equal to their physical key are sent as zero/no-change, matching the app.
+// equal to their physical key are sent as zero/no-change.
 func (d *Device) WriteButtonMappings(ctx context.Context, mappings ButtonMappings) error {
 	if len(mappings.Pairs) == 0 {
 		return fmt.Errorf("golinker: empty button mapping")
@@ -152,16 +156,15 @@ func (d *Device) WriteButtonMappings(ctx context.Context, mappings ButtonMapping
 			payload = append(payload, byte(p.Output))
 		}
 	}
-	for chunk := 0; len(payload) > 0; chunk++ {
-		n := len(payload)
-		if n > mappingChunkSize {
-			n = mappingChunkSize
-		}
+	chunk := 0
+	for len(payload) > 0 {
+		n := min(len(payload), mappingChunkSize)
 		part := append([]byte(nil), payload[:n]...)
 		payload = payload[n:]
 		if _, err := d.requestPacked(ctx, opMappingsWrite, part, uint8(chunk), true); err != nil {
 			return fmt.Errorf("golinker: mapping chunk %d: %w", chunk, err)
 		}
+		chunk++
 	}
 	return nil
 }
