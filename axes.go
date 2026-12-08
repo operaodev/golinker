@@ -65,13 +65,9 @@ type AxisProcessor struct {
 	hasLast  bool
 }
 
-// NewAxisProcessor creates a processor and normalizes zero scales to 1.
+// NewAxisProcessor creates a processor and normalizes its configuration.
 func NewAxisProcessor(cfg AxisConfig) *AxisProcessor {
-	if cfg.Deadzone < 0 {
-		cfg.Deadzone = 0
-	} else if cfg.Deadzone >= 1 {
-		cfg.Deadzone = 0.999
-	}
+	cfg.Deadzone = min(max(cfg.Deadzone, 0), 0.999)
 	for i := range cfg.Scale {
 		if cfg.Scale[i] == 0 {
 			cfg.Scale[i] = 1
@@ -80,20 +76,24 @@ func NewAxisProcessor(cfg AxisConfig) *AxisProcessor {
 	if cfg.Curve <= 0 {
 		cfg.Curve = 1
 	}
-	if len(cfg.Points) >= 2 {
-		pts := append([]CurvePoint(nil), cfg.Points...)
-		for i := range pts {
-			pts[i].Input = clampUnit(pts[i].Input)
-			if pts[i].Input < 0 {
-				pts[i].Input = 0
-			}
-		}
-		sort.SliceStable(pts, func(i, j int) bool { return pts[i].Input < pts[j].Input })
-		cfg.Points = pts
-	} else {
-		cfg.Points = nil
-	}
+	cfg.Points = normalizeCurvePoints(cfg.Points)
 	return &AxisProcessor{cfg: cfg}
+}
+
+// normalizeCurvePoints clamps inputs to 0..1, sorts them, and drops
+// configurations with fewer than two points.
+func normalizeCurvePoints(points []CurvePoint) []CurvePoint {
+	if len(points) < 2 {
+		return nil
+	}
+
+	pts := append([]CurvePoint(nil), points...)
+	for i := range pts {
+		pts[i].Input = min(max(pts[i].Input, 0), 1)
+	}
+	sort.SliceStable(pts, func(i, j int) bool { return pts[i].Input < pts[j].Input })
+
+	return pts
 }
 
 // Config returns the normalized configuration.
