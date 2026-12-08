@@ -15,14 +15,14 @@ const (
 )
 
 // StickSideSettings is one side of the on-device rocker/joystick profile.
-// Center, Range and Curve are raw firmware values. They are intentionally not
-// converted to physical units because firmware revisions use different scales.
+// Center and Range stay raw because firmware revisions use different scales.
+// Curve is decoded into its two control points.
 type StickSideSettings struct {
-	Center  byte    `json:"center"`
-	Range   byte    `json:"range"`
-	Curve   [4]byte `json:"curve"`
-	InvertX bool    `json:"invert_x"`
-	InvertY bool    `json:"invert_y"`
+	Center  byte        `json:"center"`
+	Range   byte        `json:"range"`
+	Curve   AnalogCurve `json:"curve"`
+	InvertX bool        `json:"invert_x"`
+	InvertY bool        `json:"invert_y"`
 }
 
 // StickSettings is the persistent rocker/joystick configuration. Raw preserves
@@ -91,9 +91,9 @@ func (s StickSettings) Encode() []byte {
 
 // TriggerSideSettings is one side of the persistent trigger profile.
 type TriggerSideSettings struct {
-	Center byte    `json:"center"`
-	Range  byte    `json:"range"`
-	Curve  [4]byte `json:"curve"`
+	Center byte        `json:"center"`
+	Range  byte        `json:"range"`
+	Curve  AnalogCurve `json:"curve"`
 }
 
 // TriggerSettings is the persistent trigger configuration. Swap exchanges the
