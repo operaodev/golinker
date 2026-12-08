@@ -18,7 +18,7 @@ For the protocol reference, see [PROTOCOL.md](PROTOCOL.md).
 | Area | GoLinker API | Status |
 | --- | --- | --- |
 | Change Key | `ReadButtonMappings`, `WriteButtonMappings` | Implemented and persistence-tested |
-| Joystick range/reverse/exchange | `ReadStickSettings`, `WriteStickSettings` | Implemented; raw curve bytes preserved |
+| Joystick range/reverse/exchange | `ReadStickSettings`, `WriteStickSettings` | Implemented; two-point curve decoded |
 | Joystick processing | `AxisProcessor` | Deadzone, scale, invert, X/Y swap, smoothing and curves |
 | Trigger range/exchange | `ReadTriggerSettings`, `WriteTriggerSettings` | Implemented and persistence-tested |
 | Trigger processing | `AxisProcessor.ApplyScalar` | Deadzone, scale, curve and smoothing |
@@ -116,6 +116,31 @@ left := stickAxis.Apply2D(golinker.Vector2{X: rawX, Y: rawY})
 Use a separate processor per stream. Host-side processing is not stored in the
 controller.
 
+### On-device curves
+
+`StickSideSettings.Curve` and `TriggerSideSettings.Curve` are `AnalogCurve`,
+two control points stored as `[x1, y1, x2, y2]` in a `0..255` grid. The
+response runs from `(0,0)` through both points to `(255,255)`. The two bytes of
+a point are **not** required to match: KeyLinker's presets happen to put the
+first point on the diagonal, but a custom curve may use any ordered points.
+
+```go
+side := sticks.Left
+side.Curve = golinker.AnalogCurveQuick // preset
+
+side.Curve = golinker.NewAnalogCurve( // custom
+    golinker.AnalogCurvePoint{X: 40, Y: 20},
+    golinker.AnalogCurvePoint{X: 200, Y: 230},
+)
+if !side.Curve.Valid() {
+    // x1 > x2, y1 > y2, or a jump at rest.
+}
+```
+
+Edit one point at a time with `WithFirst` and `WithSecond`; both keep the
+points ordered. `PresetOf` reports which preset a curve matches, or
+`AnalogCurvePresetCustom`.
+
 ### Firmware status
 
 ```go
@@ -153,8 +178,11 @@ exposes one of those services.
   intensities are grouped as `L+LQ` and `R+RQ`.
 - **Lighting:** up to four zones fit in the payload. Fast blink and colour-swap
   effects are firmware-dependent and are not documented as persistent features.
-- **Curves:** stick/trigger raw curve bytes are preserved. The exact mapping to
-  UI graph points is still being decoded.
+- **Curves:** stick/trigger curves are two control points in the firmware's
+  `0..255` grid. `AnalogCurve` stores `[x1, y1, x2, y2]`; the response runs from
+  `(0,0)` through both points to `(255,255)`. Drag them with `WithFirst` and
+  `WithSecond`, and use `Preset`/`PresetOf` for KeyLinker's Default, Quick,
+  Slow, Smooth and Fine responses.
 - **Macro playback:** storage and readback are verified when the firmware
   answers; the check is best-effort and time-bounded. Triggering depends on the
   physical control being bound to the macro slot. Each logical `MacroStep` is a

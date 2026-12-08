@@ -172,8 +172,10 @@ Writes send the same representation, with zero meaning "keep the physical key".
 
 ## 7. Limitations
 
-- Stick/trigger curve points are preserved but the full mapping to UI graph
-  points is not decoded.
+- Stick/trigger curves hold two control points `[x1, y1, x2, y2]` in a
+  `0..255` grid. The response runs from `(0,0)` through both points to
+  `(255,255)`; `AnalogCurve` exposes them as `First`/`Second` and validator
+  helpers.
 - Persistent gyro sensitivity and radius for the sensor mapping are not decoded.
 - Firmware metadata is read separately from the protocol. OTA flashing is not
   implemented by this library.
