@@ -80,17 +80,18 @@ operation is diagnostic.
 
 ### Compatibility checks
 
-Compatibility is decided from the advertised GATT service UUIDs. No connection
+Compatibility is decided from an advertised GATT service UUID. No connection
 is needed:
 
 ```go
-if golinker.IsCompatible(advertisedServiceUUIDs) {
+if golinker.IsCompatibleService(uuid) {
     // The device exposes a compatible configuration service.
 }
 ```
 
-For a single UUID, use `golinker.IsCompatibleService(uuid)`. The helper only
-inspects advertisement data; connecting remains the application's decision.
+`SecondaryServiceUUID` is the alternate service some controllers advertise.
+The helper only inspects a service UUID; connecting remains the application's
+decision.
 
 ### Analog processing
 

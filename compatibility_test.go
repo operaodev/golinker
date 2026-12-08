@@ -14,15 +14,3 @@ func TestIsCompatibleService(t *testing.T) {
 		}
 	}
 }
-
-func TestIsCompatible(t *testing.T) {
-	if !IsCompatible([]string{"0000180f-0000-1000-8000-00805f9b34fb", ServiceUUID}) {
-		t.Fatal("IsCompatible() = false with a compatible service")
-	}
-	if IsCompatible([]string{"0000180f-0000-1000-8000-00805f9b34fb"}) {
-		t.Fatal("IsCompatible() = true without a compatible service")
-	}
-	if IsCompatible(nil) {
-		t.Fatal("IsCompatible(nil) = true")
-	}
-}
