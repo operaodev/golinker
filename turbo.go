@@ -3,42 +3,57 @@ package golinker
 import (
 	"context"
 	"fmt"
+	"slices"
 )
 
+type TurboMode string
+
 const (
-	codeTurboKeys     = 0xb0 // 0xB0 [chunk,4]
+	TurboModeOff    TurboMode = "off"
+	TurboModeManual TurboMode = "manual"
+	TurboModeAuto   TurboMode = "auto"
+)
+
+// TurboSpeed is the rapid-fire rate sent to the controller (Hz).
+type TurboSpeed byte
+
+const (
+	// TurboSpeedMin and TurboSpeedMax bound the custom speed range accepted by
+	// WriteTurboMapping.
+	TurboSpeedMin TurboSpeed = 1
+	TurboSpeedMax TurboSpeed = 30
+
+	TurboSpeedSlow   TurboSpeed = 10
+	TurboSpeedMedium TurboSpeed = 20
+	TurboSpeedQuick  TurboSpeed = 30
+)
+
+type TurboMappingEntry struct {
+	Button Button
+	Mode   TurboMode
+}
+
+type TurboMapping struct {
+	Entries []TurboMappingEntry
+	Speed   TurboSpeed
+}
+
+func (m TurboMapping) clone() TurboMapping {
+	return TurboMapping{
+		Entries: append([]TurboMappingEntry(nil), m.Entries...),
+		Speed:   m.Speed,
+	}
+}
+
+const (
+	codeTurboKeys     = 0xb0 // 0xB0 [chunk, 4]
 	codeTurboSettings = 0xb4 // 0xB4 [0]
-	opTurboWrite      = 0x34 // turbo write
+	opTurboWrite      = 0x34
 	turboRawLen       = 14
 )
 
-// TurboMode is the per-button combo mode.
-type TurboMode uint8
-
-const (
-	TurboNone TurboMode = iota
-	TurboManual
-	TurboAutomatic
-)
-
-// TurboKey is one supported turbo button and its mode.
-type TurboKey struct {
-	Key  KeyCode   `json:"key"`
-	Mode TurboMode `json:"mode"`
-}
-
-// TurboSettings is the persistent combo configuration.
-type TurboSettings struct {
-	Length     byte              `json:"length"`
-	Speed      byte              `json:"speed"`
-	GlobalKeys [2]KeyCode        `json:"global_keys"`
-	Supported  []KeyCode         `json:"supported"`
-	Keys       []TurboKey        `json:"keys"`
-	Raw        [turboRawLen]byte `json:"-"`
-}
-
-func decodeTurboSegment(data []byte, count int) ([]KeyCode, int, error) {
-	var keys []KeyCode
+func decodeTurboSegment(data []byte, count int) ([]byte, int, error) {
+	var keys []byte
 	pos := 0
 	for len(keys) < count {
 		if pos >= len(data) {
@@ -47,7 +62,7 @@ func decodeTurboSegment(data []byte, count int) ([]KeyCode, int, error) {
 		v := data[pos]
 		pos++
 		if v&0x80 == 0 {
-			keys = append(keys, KeyCode(v))
+			keys = append(keys, v)
 			continue
 		}
 		n := int(v&0x7f) - 1
@@ -63,13 +78,22 @@ func decodeTurboSegment(data []byte, count int) ([]KeyCode, int, error) {
 	return keys, pos, nil
 }
 
-func (d *Device) readTurboKeys(ctx context.Context) (supported, autoCapable []KeyCode, err error) {
+func buttonsFromCodes(codes []byte) []Button {
+	out := make([]Button, len(codes))
+	for i, code := range codes {
+		out[i] = buttonFromCode(code)
+	}
+	return out
+}
+
+// readTurboKeys reads the supported turbo buttons and the auto-capable subset.
+func (d *Device) readTurboKeys(ctx context.Context) (supported, autoCapable []byte, err error) {
 	f, err := d.requestSimple(ctx, codeTurboKeys, []byte{0, 4}, true)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(f.Payload) < 2 {
-		return nil, nil, fmt.Errorf("golinker: short turbo key response")
+		return nil, nil, fmt.Errorf("golinker: short turbo key response: %x", f.Payload)
 	}
 	total := int(f.Payload[0])
 	data := append([]byte(nil), f.Payload[1:]...)
@@ -80,7 +104,7 @@ func (d *Device) readTurboKeys(ctx context.Context) (supported, autoCapable []Ke
 		}
 		part, err := d.requestSimple(ctx, codeTurboKeys, []byte{byte(chunk), 4}, true)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("golinker: turbo key chunk %d: %w", chunk, err)
 		}
 		if len(part.Payload) == 0 {
 			break
@@ -101,6 +125,12 @@ func (d *Device) readTurboKeys(ctx context.Context) (supported, autoCapable []Ke
 		return supported, nil, nil
 	}
 	autoCount := int(data[pos])
+	if autoCount == 0 {
+		return supported, nil, nil
+	}
+	if pos+1 > len(data) {
+		return nil, nil, fmt.Errorf("golinker: truncated turbo auto key list")
+	}
 	autoCapable, _, err = decodeTurboSegment(data[pos+1:], autoCount)
 	if err != nil {
 		return nil, nil, err
@@ -108,85 +138,146 @@ func (d *Device) readTurboKeys(ctx context.Context) (supported, autoCapable []Ke
 	return supported, autoCapable, nil
 }
 
-// ReadTurboSettings reads the supported key list and the full combo payload.
-func (d *Device) ReadTurboSettings(ctx context.Context) (*TurboSettings, error) {
-	supported, _, err := d.readTurboKeys(ctx)
+func turboModeAtIndex(raw [turboRawLen]byte, index int) TurboMode {
+	if index < 0 || index >= 24 {
+		return TurboModeOff
+	}
+	mode := TurboModeOff
+	if raw[4+index/8]&(1<<uint(index%8)) != 0 {
+		mode = TurboModeManual
+	}
+	if raw[7+index/8]&(1<<uint(index%8)) != 0 {
+		mode = TurboModeAuto
+	}
+	return mode
+}
+
+// readTurboMapping reads the supported buttons and current 14-byte turbo
+// configuration, preserving undecoded bytes in raw. Must run from the worker.
+func (d *Device) readTurboMapping(ctx context.Context) (TurboMapping, [turboRawLen]byte, []Button, []Button, error) {
+	supportedRaw, autoRaw, err := d.readTurboKeys(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("golinker: turbo keys: %w", err)
+		return TurboMapping{}, [turboRawLen]byte{}, nil, nil, fmt.Errorf("turbo keys: %w", err)
 	}
 	f, err := d.requestSimple(ctx, codeTurboSettings, []byte{0}, true)
 	if err != nil {
-		return nil, fmt.Errorf("golinker: turbo settings: %w", err)
+		return TurboMapping{}, [turboRawLen]byte{}, nil, nil, fmt.Errorf("turbo settings: %w", err)
 	}
 	if len(f.Payload) < turboRawLen {
-		return nil, fmt.Errorf("golinker: turbo settings too short: %d", len(f.Payload))
+		return TurboMapping{}, [turboRawLen]byte{}, nil, nil, fmt.Errorf("golinker: turbo settings too short: %d", len(f.Payload))
 	}
-	t := &TurboSettings{Supported: supported, Length: f.Payload[0], Speed: f.Payload[1]}
-	t.GlobalKeys[0], t.GlobalKeys[1] = KeyCode(f.Payload[2]), KeyCode(f.Payload[3])
-	for i, key := range supported[:min(len(supported), 24)] {
-		mode := TurboNone
-		if f.Payload[4+i/8]&(1<<uint(i%8)) != 0 {
-			mode = TurboManual
-		}
-		if f.Payload[7+i/8]&(1<<uint(i%8)) != 0 {
-			mode = TurboAutomatic
-		}
-		t.Keys = append(t.Keys, TurboKey{Key: key, Mode: mode})
+	var raw [turboRawLen]byte
+	copy(raw[:], f.Payload[:turboRawLen])
+	supported := buttonsFromCodes(supportedRaw)
+	m := TurboMapping{
+		Speed:   clampTurboSpeed(TurboSpeed(raw[1])),
+		Entries: make([]TurboMappingEntry, len(supported)),
 	}
-	copy(t.Raw[:], f.Payload[:turboRawLen])
-	return t, nil
+	for i, b := range supported {
+		m.Entries[i] = TurboMappingEntry{Button: b, Mode: turboModeAtIndex(raw, i)}
+	}
+	return m, raw, supported, buttonsFromCodes(autoRaw), nil
 }
 
-func setBit24(buf []byte, index int) {
-	if index >= 0 && index < 24 {
-		buf[index/8] |= 1 << uint(index%8)
-	}
+// ReadTurboMapping returns a copy of the turbo mapping loaded by Open.
+func (d *Device) ReadTurboMapping(ctx context.Context) (TurboMapping, error) {
+	var out TurboMapping
+	err := d.submit(ctx, func() error {
+		out = d.turbo.clone()
+		return nil
+	})
+	return out, err
 }
 
-// Encode builds the 14-byte opcode 0x34 payload.
-func (t TurboSettings) Encode() ([]byte, error) {
-	if len(t.Supported) == 0 {
-		return nil, fmt.Errorf("golinker: turbo has no supported keys")
+func turboModeValid(mode TurboMode) bool {
+	switch mode {
+	case TurboModeOff, TurboModeManual, TurboModeAuto:
+		return true
 	}
-	out := t.Raw
-	if out[0] == 0 {
-		out[0] = byte(len(t.Supported))
+	return false
+}
+
+func clampTurboSpeed(speed TurboSpeed) TurboSpeed {
+	if speed < TurboSpeedMin {
+		return TurboSpeedMin
 	}
-	out[1] = t.Speed
-	out[2], out[3] = byte(t.GlobalKeys[0]), byte(t.GlobalKeys[1])
+	if speed > TurboSpeedMax {
+		return TurboSpeedMax
+	}
+	return speed
+}
+
+// writeTurboMapping validates mapping against the cached layout and writes the
+// 14-byte turbo record. Must run from the worker.
+func (d *Device) writeTurboMapping(ctx context.Context, mapping TurboMapping) ([turboRawLen]byte, error) {
+	var zero [turboRawLen]byte
+	if len(d.turboSupported) == 0 {
+		return zero, fmt.Errorf("golinker: turbo supported keys not loaded")
+	}
+	if len(mapping.Entries) != len(d.turboSupported) {
+		return zero, fmt.Errorf("golinker: turbo mapping has %d entries, device supports %d", len(mapping.Entries), len(d.turboSupported))
+	}
+	out := d.turboRaw
+	out[1] = byte(clampTurboSpeed(mapping.Speed))
 	out[4], out[5], out[6] = 0, 0, 0
 	out[7], out[8], out[9] = 0, 0, 0
-	for _, k := range t.Keys {
-		index := -1
-		for i, supported := range t.Supported {
-			if supported == k.Key {
-				index = i
-				break
-			}
+	for i, e := range mapping.Entries {
+		if e.Button != d.turboSupported[i] {
+			return zero, fmt.Errorf("golinker: turbo position %d is %q, want %q", i, e.Button, d.turboSupported[i])
 		}
-		if index < 0 {
+		if !turboModeValid(e.Mode) {
+			return zero, fmt.Errorf("golinker: invalid turbo mode %q for %q", e.Mode, e.Button)
+		}
+		if i >= 24 {
 			continue
 		}
-		switch k.Mode {
-		case TurboManual:
-			setBit24(out[4:7], index)
-		case TurboAutomatic:
-			setBit24(out[7:10], index)
+		switch e.Mode {
+		case TurboModeManual:
+			out[4+i/8] |= 1 << uint(i%8)
+		case TurboModeAuto:
+			if len(d.turboAuto) > 0 && !slices.Contains(d.turboAuto, e.Button) {
+				return zero, fmt.Errorf("golinker: %q does not support auto turbo", e.Button)
+			}
+			out[7+i/8] |= 1 << uint(i%8)
 		}
 	}
-	// Bytes 10/11 are also written to 12/13.
 	out[12], out[13] = out[10], out[11]
-	return append([]byte(nil), out[:]...), nil
+	if _, err := d.requestPacked(ctx, opTurboWrite, out[:], 0); err != nil {
+		return zero, fmt.Errorf("golinker: write turbo: %w", err)
+	}
+	return out, nil
 }
 
-// WriteTurboSettings writes the persistent combo configuration.
-func (d *Device) WriteTurboSettings(ctx context.Context, t TurboSettings) error {
-	payload, err := t.Encode()
-	if err != nil {
-		return err
-	}
-	if _, err := d.requestPacked(ctx, opTurboWrite, payload, 0, true); err != nil {
-		return fmt.Errorf("golinker: write turbo: %w", err)
-	}
-	return nil
+// WriteTurboMapping writes the full turbo configuration and updates the device
+// cache on success.
+func (d *Device) WriteTurboMapping(ctx context.Context, mapping TurboMapping) error {
+	next := mapping.clone()
+	next.Speed = clampTurboSpeed(next.Speed)
+	return d.submit(ctx, func() error {
+		raw, err := d.writeTurboMapping(ctx, next)
+		if err != nil {
+			return err
+		}
+		d.turbo = next
+		d.turboRaw = raw
+		return nil
+	})
+}
+
+// ResetTurboMapping disables turbo for every button while preserving the
+// current speed and undecoded fields.
+func (d *Device) ResetTurboMapping(ctx context.Context) error {
+	return d.submit(ctx, func() error {
+		next := d.turbo.clone()
+		for i := range next.Entries {
+			next.Entries[i].Mode = TurboModeOff
+		}
+		raw, err := d.writeTurboMapping(ctx, next)
+		if err != nil {
+			return err
+		}
+		d.turbo = next
+		d.turboRaw = raw
+		return nil
+	})
 }

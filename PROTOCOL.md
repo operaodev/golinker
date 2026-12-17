@@ -53,7 +53,7 @@ A plaintext frame is:
 Frames are obfuscated before transmission with a reversible XOR transform that
 uses fixed tables. There is no external key or per-session secret. The inverse
 transform restores the plaintext notification bytes. The implementation lives
-in `internal/protocol/codec.go` and is covered by round-trip tests.
+in `codec.go`.
 
 ### 2.1 Simple frames
 
@@ -163,8 +163,6 @@ Writes send the same representation, with zero meaning "keep the physical key".
   computes checksums.
 - Typed structs model the configuration. Fields that are not decoded are kept
   as raw bytes so a read-modify-write cycle does not discard them.
-- `AxisProcessor` applies deadzone, scale, invert, swap, smoothing and curves on
-  the host. It does not modify controller state.
 - `IsCompatibleService` and `IsCompatible` identify compatible controllers from
   advertised service UUIDs without connecting.
 - `RawRequest` is an escape hatch for diagnostics; callers own the opcode and
@@ -185,11 +183,8 @@ Writes send the same representation, with zero meaning "keep the physical key".
 
 ## 8. Tests
 
-Unit tests use an in-memory transport and require no hardware:
+Tests must run offline without a controller:
 
 ```bash
 go test ./...
 ```
-
-Hardware validation is described in [README.md](README.md). It is opt-in, loads
-`.env` from the module root and never runs unless `GOLINKER_HARDWARE=true`.

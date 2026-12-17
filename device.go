@@ -1,9 +1,3 @@
-// Package golinker implements a controller configuration protocol.
-//
-// The package never scans, connects or owns a BLE/HID device. The application
-// connects and subscribes to the controller's GATT notifications, then hands
-// the raw encrypted frames to a Transport. New starts the protocol session;
-// Open also performs the handshake and reads identity/capabilities.
 package golinker
 
 import (
@@ -12,38 +6,22 @@ import (
 	"fmt"
 	"sync"
 	"time"
-
-	"github.com/operaodev/golinker/internal/protocol"
 )
 
 const (
-	// ServiceUUID is the primary configuration service.
-	ServiceUUID = "d7f010e0-660d-46e9-96c3-19c4148bdab5"
-	// WriteCharUUID receives encrypted commands.
-	WriteCharUUID = "d7f010e1-660d-46e9-96c3-19c4148bdab5"
-	// NotifyCharUUID delivers encrypted responses and live reports.
-	NotifyCharUUID = "d7f010e2-660d-46e9-96c3-19c4148bdab5"
-
 	opHandshake = 0x16
 	opWrapper   = 0x19
-	opInfo      = 0x91
-	opFeatures  = 0xb0
 )
 
-var (
-	// ErrClosed is returned after Close.
-	ErrClosed = errors.New("golinker: device closed")
-	// ErrUnsupported means the controller/transport cannot perform the request.
-	ErrUnsupported = errors.New("golinker: unsupported by this device or transport")
-)
+// ErrClosed is returned after Close or when the notifications channel ends.
+var ErrClosed = errors.New("golinker: device closed")
 
 // Transport is one already-connected, notification-subscribed frame channel.
-// Write receives encrypted bytes exactly as they must be written to the
-// configuration characteristic. Notifications must yield the encrypted
-// characteristic value without any framing modifications.
 type Transport interface {
 	Write(ctx context.Context, frame []byte) error
 	Notifications() <-chan []byte
+	// ServiceUUIDs returns the GATT service UUIDs advertised by the controller.
+	ServiceUUIDs() []string
 }
 
 // Option configures a Device.
@@ -51,107 +29,294 @@ type Option func(*Device)
 
 // WithTimeout changes the response timeout (default 5 seconds).
 func WithTimeout(d time.Duration) Option {
-	return func(dv *Device) {
+	return func(dev *Device) {
 		if d > 0 {
-			dv.timeout = d
+			dev.timeout = d
 		}
 	}
 }
 
-// WithDebug installs a trace callback. It may be called concurrently.
-func WithDebug(fn func(format string, args ...any)) Option {
-	return func(dv *Device) { dv.debug = fn }
-}
-
-// WithActivator adds optional host-side motor activation (for example HID).
-func WithActivator(a MotorActivation) Option {
-	return func(dv *Device) { dv.activator = a }
+type command struct {
+	ctx  context.Context
+	run  func() error
+	done chan error
 }
 
 type waiter struct {
 	opcode byte
-	ch     chan protocol.Frame
+	ch     chan Frame
 }
 
-// Device is a live protocol session over an application-owned
-// transport.
+// Device serializes all operations through one worker. State fields are only
+// touched from inside worker closures.
 type Device struct {
 	transport Transport
-	session   *protocol.Session
+	session   *Session
 	timeout   time.Duration
-	debug     func(string, ...any)
-	activator MotorActivation
 
-	writeMu   sync.Mutex
-	requestMu sync.Mutex
+	queue    chan command
+	closed   chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+
 	pendingMu sync.Mutex
 	pending   map[byte]*waiter
 
-	closeOnce sync.Once
-	done      chan struct{}
-	closed    chan struct{}
+	mapping        ButtonMapping
+	turbo          TurboMapping
+	turboRaw       [turboRawLen]byte
+	turboSupported []Button
+	turboAuto      []Button
+	lightingCount  int
+	lighting       LightingZones
+	motorSlots     []int
+	motorRaw       [motorRawLen]byte
+	vibration      Vibration
+	triggers       Triggers
+	triggerRaw     [triggerRawLen]byte
+	joysticks      Joysticks
+	joystickRaw    [joystickRawLen]byte
+	macroLayout    []Button
+	macroSlots     []int
+	macros         Macros
+	macroRaw       map[int][]byte
 
-	sensorCh chan SensorFrame
-	inputCh  chan InputEvent
+	firmwareDone   chan struct{}
+	firmware       *FirmwareStatus
+	firmwareErr    error
+	cancelFirmware context.CancelFunc
+
+	info         *DeviceInfo
+	capabilities *Capabilities
 }
 
-// New starts a protocol session. It performs no I/O.
-func New(t Transport, opts ...Option) (*Device, error) {
+// Open connects the protocol session, performs the handshake and loads the
+// current button mapping before returning. It first checks that the transport
+// advertises a compatible configuration service.
+func Open(ctx context.Context, t Transport, opts ...Option) (*Device, error) {
 	if t == nil {
 		return nil, errors.New("golinker: nil transport")
 	}
+	if !IsCompatible(t.ServiceUUIDs()) {
+		return nil, ErrIncompatible
+	}
 	d := &Device{
 		transport: t,
-		session:   protocol.NewSession(),
+		session:   NewSession(),
 		timeout:   5 * time.Second,
-		pending:   make(map[byte]*waiter),
-		done:      make(chan struct{}),
+		queue:     make(chan command, 64),
 		closed:    make(chan struct{}),
-		sensorCh:  make(chan SensorFrame, 64),
-		inputCh:   make(chan InputEvent, 64),
+		pending:   make(map[byte]*waiter),
 	}
 	for _, opt := range opts {
 		opt(d)
 	}
+	d.wg.Add(2)
+	go d.worker()
 	go d.readLoop()
-	return d, nil
-}
 
-// Open creates a session and performs the protocol handshake.
-func Open(ctx context.Context, t Transport, opts ...Option) (*Device, error) {
-	d, err := New(t, opts...)
-	if err != nil {
-		return nil, err
-	}
-	if err := d.Handshake(ctx); err != nil {
+	if err := d.submit(ctx, func() error {
+		_, err := d.requestSimple(ctx, opHandshake, []byte{0x03, 0xdf, 0xa9, 0x01}, false)
+		return err
+	}); err != nil {
 		_ = d.Close()
-		return nil, err
+		return nil, fmt.Errorf("golinker: handshake: %w", err)
 	}
+
+	if err := d.submit(ctx, func() error {
+		info, err := d.readInfo(ctx)
+		if err != nil {
+			return fmt.Errorf("info: %w", err)
+		}
+		caps, err := d.readCapabilities(ctx)
+		if err != nil {
+			return fmt.Errorf("capabilities: %w", err)
+		}
+		d.info = info
+		d.capabilities = caps
+		return nil
+	}); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("golinker: read device info: %w", err)
+	}
+
+	if err := d.submit(ctx, func() error {
+		m, err := d.readButtonMapping(ctx)
+		if err != nil {
+			return err
+		}
+		d.mapping = m
+		return nil
+	}); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("golinker: read button mapping: %w", err)
+	}
+
+	if err := d.submit(ctx, func() error {
+		tm, raw, supported, auto, err := d.readTurboMapping(ctx)
+		if err != nil {
+			return err
+		}
+		d.turbo = tm
+		d.turboRaw = raw
+		d.turboSupported = supported
+		d.turboAuto = auto
+		return nil
+	}); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("golinker: read turbo mapping: %w", err)
+	}
+
+	if err := d.submit(ctx, func() error {
+		count := d.capabilities.LightZones
+		d.lightingCount = count
+		if count == 0 {
+			d.lighting = LightingZones{}
+			return nil
+		}
+		z, err := d.readLighting(ctx, count)
+		if err != nil {
+			return err
+		}
+		d.lighting = z
+		return nil
+	}); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("golinker: read lighting: %w", err)
+	}
+
+	if err := d.submit(ctx, func() error {
+		slots := motorSlotsFromCapabilities(d.capabilities)
+		d.motorSlots = slots
+		if len(slots) == 0 {
+			d.vibration = Vibration{}
+			d.motorRaw = [motorRawLen]byte{}
+			return nil
+		}
+		v, raw, err := d.readVibration(ctx, slots)
+		if err != nil {
+			return err
+		}
+		d.vibration = v
+		d.motorRaw = raw
+		return nil
+	}); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("golinker: read vibration: %w", err)
+	}
+
+	if err := d.submit(ctx, func() error {
+		tr, raw, err := d.readTriggers(ctx)
+		if err != nil {
+			return err
+		}
+		d.triggers = tr
+		d.triggerRaw = raw
+		return nil
+	}); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("golinker: read triggers: %w", err)
+	}
+
+	if err := d.submit(ctx, func() error {
+		j, raw, err := d.readJoysticks(ctx)
+		if err != nil {
+			return err
+		}
+		d.joysticks = j
+		d.joystickRaw = raw
+		return nil
+	}); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("golinker: read joysticks: %w", err)
+	}
+
+	if err := d.submit(ctx, func() error {
+		layout, slots, macros, raws, err := d.readMacros(ctx, d.capabilities)
+		if err != nil {
+			return err
+		}
+		d.macroLayout = layout
+		d.macroSlots = slots
+		d.macros = macros
+		d.macroRaw = raws
+		return nil
+	}); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("golinker: read macros: %w", err)
+	}
+
+	d.startFirmwareFetch()
 	return d, nil
 }
 
-func (d *Device) logf(format string, args ...any) {
-	if d.debug != nil {
-		d.debug(format, args...)
+func (d *Device) worker() {
+	defer d.wg.Done()
+	for {
+		select {
+		case <-d.closed:
+			return
+		case cmd := <-d.queue:
+			select {
+			case <-d.closed:
+				cmd.done <- ErrClosed
+				continue
+			default:
+			}
+			if err := cmd.ctx.Err(); err != nil {
+				cmd.done <- err
+				continue
+			}
+			cmd.done <- runCommand(cmd.run)
+		}
 	}
 }
 
-// Handshake sends the 0x16(03 DF A9 01) initialization frame.
-func (d *Device) Handshake(ctx context.Context) error {
-	_, err := d.requestSimple(ctx, opHandshake, []byte{0x03, 0xdf, 0xa9, 0x01}, false)
-	return err
+func runCommand(run func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("golinker: panic: %v", r)
+		}
+	}()
+	return run()
 }
 
-// Send performs a one-way write, without waiting for a response.
-func (d *Device) Send(ctx context.Context, opcode byte, payload []byte) error {
-	plain := d.session.BuildSimple(opcode, payload)
-	return d.writePlain(ctx, plain)
+func (d *Device) submit(ctx context.Context, run func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-d.closed:
+		return ErrClosed
+	default:
+	}
+
+	cmd := command{
+		ctx:  ctx,
+		run:  run,
+		done: make(chan error, 1),
+	}
+	select {
+	case d.queue <- cmd:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-d.closed:
+		return ErrClosed
+	}
+
+	select {
+	case err := <-cmd.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-d.closed:
+		return ErrClosed
+	}
 }
 
-// Close stops the session. It never closes the application's transport.
-func (d *Device) Close() error {
-	d.closeOnce.Do(func() {
-		close(d.done)
+func (d *Device) stop() {
+	d.stopOnce.Do(func() {
+		close(d.closed)
 		d.pendingMu.Lock()
 		for seq, w := range d.pending {
 			delete(d.pending, seq)
@@ -159,34 +324,36 @@ func (d *Device) Close() error {
 		}
 		d.pendingMu.Unlock()
 	})
+}
+
+// Close stops the worker and notification loop. It never closes the caller's
+// transport.
+func (d *Device) Close() error {
+	if d.cancelFirmware != nil {
+		d.cancelFirmware()
+	}
+	d.stop()
+	d.wg.Wait()
 	return nil
 }
 
-// Closed is closed when the notification source ends or Close is called.
-func (d *Device) Closed() <-chan struct{} { return d.closed }
-
 func (d *Device) readLoop() {
-	defer close(d.closed)
+	defer d.wg.Done()
+	defer d.stop()
 	src := d.transport.Notifications()
 	for {
 		select {
-		case <-d.done:
+		case <-d.closed:
 			return
 		case raw, ok := <-src:
 			if !ok {
 				return
 			}
 			if len(raw) < 5 {
-				d.logf("RX invalid length=%d", len(raw))
 				continue
 			}
-			f, err := protocol.Decode(raw)
-			if err != nil {
-				d.logf("RX decode: %v", err)
-				continue
-			}
-			if !f.SumOK {
-				d.logf("RX bad checksum op=0x%02x seq=0x%02x", f.Opcode, f.Seq)
+			f, err := Decode(raw)
+			if err != nil || !f.SumOK {
 				continue
 			}
 			d.dispatchFrame(f)
@@ -194,26 +361,17 @@ func (d *Device) readLoop() {
 	}
 }
 
-func (d *Device) dispatchFrame(f protocol.Frame) {
-	if f.Opcode == 0x1f {
-		d.handleInputFrame(f)
-	}
-
+func (d *Device) dispatchFrame(f Frame) {
 	opcode := f.Opcode
+	d.pendingMu.Lock()
 	if f.Opcode == opWrapper {
-		d.pendingMu.Lock()
-		w := d.pending[f.Seq]
-		d.pendingMu.Unlock()
-		if w != nil {
+		if w := d.pending[f.Seq]; w != nil {
 			opcode = w.opcode
 		}
 	}
-
-	d.pendingMu.Lock()
 	matchSeq := f.Seq
 	w := d.pending[matchSeq]
 	if w == nil && f.Opcode != opWrapper {
-		// Some firmware echo a different sequence but keep the opcode.
 		for seq, c := range d.pending {
 			if c.opcode == opcode {
 				w, matchSeq = c, seq
@@ -227,70 +385,53 @@ func (d *Device) dispatchFrame(f protocol.Frame) {
 	d.pendingMu.Unlock()
 
 	if w == nil {
-		d.logf("RX unsolicited op=0x%02x seq=0x%02x payload=%x", opcode, f.Seq, f.Payload)
 		return
 	}
 	out := f
 	out.Opcode = opcode
-	d.logf("RX op=0x%02x seq=0x%02x payload=%x", out.Opcode, out.Seq, out.Payload)
 	w.ch <- out
 }
 
+// writePlain sends one frame without waiting for a response. Must run from the
+// worker (or during Open before the worker is used).
 func (d *Device) writePlain(ctx context.Context, plain []byte) error {
-	select {
-	case <-d.closed:
-		return ErrClosed
-	default:
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	wire := protocol.Encrypt(plain)
-	d.logf("TX %x", wire)
-	d.writeMu.Lock()
-	err := d.transport.Write(ctx, wire)
-	d.writeMu.Unlock()
-	if err != nil {
+	if err := d.transport.Write(ctx, Encrypt(plain)); err != nil {
 		return fmt.Errorf("golinker: write: %w", err)
 	}
 	return nil
 }
 
-// requestSimple writes and optionally waits for a response.
-func (d *Device) requestSimple(ctx context.Context, opcode byte, payload []byte, wait bool) (protocol.Frame, error) {
-	if !wait {
-		return protocol.Frame{}, d.Send(ctx, opcode, payload)
-	}
+func (d *Device) requestSimple(ctx context.Context, opcode byte, payload []byte, wait bool) (Frame, error) {
 	plain := d.session.BuildSimple(opcode, payload)
-	return d.exchange(ctx, plain, opcode, plain[2])
-}
-
-// requestPacked writes a packed frame using the next cycling length tag.
-func (d *Device) requestPacked(ctx context.Context, opcode byte, payload []byte, seqTag uint8, wait bool) (protocol.Frame, error) {
-	plain := d.session.BuildPackedAuto(opcode, payload, seqTag)
 	if !wait {
-		return protocol.Frame{}, d.writePlain(ctx, plain)
+		return Frame{}, d.writePlain(ctx, plain)
 	}
 	return d.exchange(ctx, plain, opcode, plain[2])
 }
 
-// requestPackedTag writes a packed frame with an explicit length tag. Macro
-// writes use the macro slot as this tag.
-func (d *Device) requestPackedTag(ctx context.Context, opcode byte, payload []byte, lengthTag, seqTag uint8, wait bool) (protocol.Frame, error) {
+func (d *Device) requestPacked(ctx context.Context, opcode byte, payload []byte, seqTag uint8) (Frame, error) {
+	plain := d.session.BuildPackedAuto(opcode, payload, seqTag)
+	return d.exchange(ctx, plain, opcode, plain[2])
+}
+
+func (d *Device) requestPackedTag(ctx context.Context, opcode byte, payload []byte, lengthTag, seqTag uint8, wait bool) (Frame, error) {
 	plain := d.session.BuildPacked(opcode, payload, lengthTag, seqTag)
 	if !wait {
-		return protocol.Frame{}, d.writePlain(ctx, plain)
+		return Frame{}, d.writePlain(ctx, plain)
 	}
 	return d.exchange(ctx, plain, opcode, plain[2])
 }
 
-func (d *Device) exchange(ctx context.Context, plain []byte, opcode, seq byte) (protocol.Frame, error) {
+func (d *Device) exchange(ctx context.Context, plain []byte, opcode, seq byte) (Frame, error) {
 	select {
 	case <-d.closed:
-		return protocol.Frame{}, ErrClosed
+		return Frame{}, ErrClosed
 	default:
 	}
-	d.requestMu.Lock()
-	defer d.requestMu.Unlock()
-
-	w := &waiter{opcode: opcode, ch: make(chan protocol.Frame, 1)}
+	w := &waiter{opcode: opcode, ch: make(chan Frame, 1)}
 	d.pendingMu.Lock()
 	d.pending[seq] = w
 	d.pendingMu.Unlock()
@@ -300,13 +441,8 @@ func (d *Device) exchange(ctx context.Context, plain []byte, opcode, seq byte) (
 		d.pendingMu.Unlock()
 	}()
 
-	// Serialize request/response exchanges. The controller has a very small
-	// command queue and overlapping requests can lose replies.
-	d.writeMu.Lock()
-	err := d.writeLocked(ctx, plain)
-	d.writeMu.Unlock()
-	if err != nil {
-		return protocol.Frame{}, err
+	if err := d.writePlain(ctx, plain); err != nil {
+		return Frame{}, err
 	}
 
 	timer := time.NewTimer(d.timeout)
@@ -314,77 +450,14 @@ func (d *Device) exchange(ctx context.Context, plain []byte, opcode, seq byte) (
 	select {
 	case f, ok := <-w.ch:
 		if !ok {
-			return protocol.Frame{}, ErrClosed
+			return Frame{}, ErrClosed
 		}
 		return f, nil
 	case <-ctx.Done():
-		return protocol.Frame{}, ctx.Err()
+		return Frame{}, ctx.Err()
 	case <-timer.C:
-		return protocol.Frame{}, fmt.Errorf("golinker: timeout waiting for opcode 0x%02x seq=0x%02x", opcode, seq)
-	case <-d.done:
-		return protocol.Frame{}, ErrClosed
+		return Frame{}, fmt.Errorf("golinker: timeout waiting for opcode 0x%02x seq=0x%02x", opcode, seq)
+	case <-d.closed:
+		return Frame{}, ErrClosed
 	}
 }
-
-func (d *Device) writeLocked(ctx context.Context, plain []byte) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	wire := protocol.Encrypt(plain)
-	d.logf("TX %x", wire)
-	if err := d.transport.Write(ctx, wire); err != nil {
-		return fmt.Errorf("golinker: write: %w", err)
-	}
-	return nil
-}
-
-// Info reads identity/firmware (code 145).
-func (d *Device) Info(ctx context.Context) (*DeviceInfo, error) {
-	f, err := d.requestSimple(ctx, opInfo, nil, true)
-	if err != nil {
-		return nil, err
-	}
-	return ParseDeviceInfo(f.Payload)
-}
-
-// Capabilities reads the feature bitfields with 0xB0(0,1).
-func (d *Device) Capabilities(ctx context.Context) (*Capabilities, error) {
-	f, err := d.requestSimple(ctx, opFeatures, []byte{0, 1}, true)
-	if err != nil {
-		return nil, err
-	}
-	return ParseCapabilities(f.Payload)
-}
-
-// RawRequest is an advanced escape hatch for diagnostics. The caller owns the
-// interpretation of the response.
-func (d *Device) RawRequest(ctx context.Context, opcode byte, payload []byte) ([]byte, error) {
-	f, err := d.requestSimple(ctx, opcode, payload, true)
-	if err != nil {
-		return nil, err
-	}
-	return f.Payload, nil
-}
-
-// Rumble activates the motors through the optional MotorActivation. Values
-// are 0..1. This is separate from SetMotorConfig, which stores intensity
-// settings on the controller.
-func (d *Device) Rumble(ctx context.Context, left, right float64, duration time.Duration) error {
-	if d.activator == nil {
-		return ErrUnsupported
-	}
-	if left < 0 {
-		left = 0
-	} else if left > 1 {
-		left = 1
-	}
-	if right < 0 {
-		right = 0
-	} else if right > 1 {
-		right = 1
-	}
-	return d.activator.Rumble(ctx, left, right, duration)
-}
-
-// HasRumble reports whether motor activation is available.
-func (d *Device) HasRumble() bool { return d.activator != nil }

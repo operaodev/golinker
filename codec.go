@@ -1,8 +1,4 @@
-// Package protocol implements the controller wire format.
-//
-// It contains no transport code. Callers hand it plaintext or encrypted
-// frames; everything here is deterministic and unit-testable.
-package protocol
+package golinker
 
 import (
 	"crypto/rand"

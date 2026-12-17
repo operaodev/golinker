@@ -41,36 +41,93 @@ type FirmwareStatus struct {
 	Release       *FirmwareRelease
 }
 
-// CheckFirmware reads the controller identity and queries the published
-// firmware for it.
-func (d *Device) CheckFirmware(ctx context.Context) (*FirmwareStatus, error) {
-	info, err := d.Info(ctx)
-	if err != nil {
-		return nil, err
+func (s *FirmwareStatus) clone() *FirmwareStatus {
+	if s == nil {
+		return nil
 	}
-	return CheckFirmware(ctx, info)
+	out := *s
+	if s.Current != nil {
+		current := *s.Current
+		current.Raw = append([]byte(nil), s.Current.Raw...)
+		out.Current = &current
+	}
+	if s.Release != nil {
+		release := *s.Release
+		out.Release = &release
+	}
+	return &out
 }
 
-// CheckFirmware compares info with the latest published firmware.
-func CheckFirmware(ctx context.Context, info *DeviceInfo) (*FirmwareStatus, error) {
+// startFirmwareFetch launches the identity + HTTP firmware lookup in the
+// background when the Device is instantiated.
+func (d *Device) startFirmwareFetch() {
+	d.firmwareDone = make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	d.cancelFirmware = cancel
+	d.wg.Add(1)
+	go d.loadFirmware(ctx)
+}
+
+func (d *Device) loadFirmware(ctx context.Context) {
+	defer d.wg.Done()
+	defer close(d.firmwareDone)
+
+	info := d.info
 	if info == nil {
-		return nil, fmt.Errorf("golinker: nil device info")
+		d.firmwareErr = fmt.Errorf("golinker: device info not loaded")
+		return
 	}
-	release, err := FetchFirmware(ctx, info.VID, info.PID, info.Version)
+	release, err := fetchFirmware(ctx, info.VID, info.PID, info.Version)
 	if err != nil {
-		return nil, err
+		d.firmwareErr = err
+		return
 	}
-	return &FirmwareStatus{
-		Current:       info,
+	d.firmware = &FirmwareStatus{
+		Current:       info.clone(),
 		LatestVersion: release.Version,
 		Updated:       compareVersions(info.Version, release.Version) >= 0,
 		Release:       release,
-	}, nil
+	}
 }
 
-// FetchFirmware queries the published firmware for a VID/PID and current
-// version. An unknown product or an unreachable service returns an error.
-func FetchFirmware(ctx context.Context, vid, pid, current string) (*FirmwareRelease, error) {
+// FirmwareDone is closed when the background firmware lookup finishes.
+func (d *Device) FirmwareDone() <-chan struct{} {
+	if d.firmwareDone == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return d.firmwareDone
+}
+
+// ReadFirmware returns the firmware information fetched in the background on
+// Open. It waits until the lookup finishes or ctx is canceled.
+func (d *Device) ReadFirmware(ctx context.Context) (*FirmwareStatus, error) {
+	select {
+	case <-d.closed:
+		return nil, ErrClosed
+	default:
+	}
+	if d.firmwareDone == nil {
+		return nil, fmt.Errorf("golinker: firmware lookup not started")
+	}
+	select {
+	case <-d.firmwareDone:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-d.closed:
+		return nil, ErrClosed
+	}
+	if d.firmwareErr != nil {
+		return nil, d.firmwareErr
+	}
+	if d.firmware == nil {
+		return nil, fmt.Errorf("golinker: firmware lookup returned no data")
+	}
+	return d.firmware.clone(), nil
+}
+
+func fetchFirmware(ctx context.Context, vid, pid, current string) (*FirmwareRelease, error) {
 	if strings.TrimSpace(vid) == "" || strings.TrimSpace(pid) == "" {
 		return nil, fmt.Errorf("golinker: missing firmware vid/pid")
 	}
@@ -156,4 +213,22 @@ func versionNumbers(version string) []int {
 	}
 	flush()
 	return numbers
+}
+
+// RawRequest sends a simple request and returns the raw response payload.
+// It is an escape hatch for diagnostics and experimental commands.
+func (d *Device) RawRequest(ctx context.Context, opcode byte, payload []byte) ([]byte, error) {
+	var out []byte
+	err := d.submit(ctx, func() error {
+		f, err := d.requestSimple(ctx, opcode, payload, true)
+		if err != nil {
+			return err
+		}
+		out = append([]byte(nil), f.Payload...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
